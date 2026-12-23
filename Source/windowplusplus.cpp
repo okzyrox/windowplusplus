@@ -28,11 +28,43 @@ namespace {
 
 const wchar_t* CLASS_NAME = L"WPPWindow";
 
+/// Scaling
 constexpr int BORDER_SIZE = 6;
+constexpr int DPI_SCALE = 96;
+constexpr int DPI_SCALE_TEN = 960;
+
+/// Colors & Blending
+constexpr COLORREF COLOR_WHITE = RGB(255, 255, 255);
+constexpr COLORREF COLOR_BLACK = RGB(0, 0, 0);
+constexpr COLORREF DEFAULT_CAPTION_COLOR = COLOR_WHITE;
+constexpr COLORREF CLOSE_BUTTON_ACTIVE_COLOR = RGB(232, 17, 35);
+constexpr COLORREF CLOSE_BUTTON_TEXT_COLOR = COLOR_WHITE;
+constexpr uint32_t ACTIVE_FRAME_PIXEL = 0xBF2F2F2F;
+constexpr uint32_t INACTIVE_FRAME_PIXEL = 0x842F2F2F;
+constexpr uint32_t INNER_FRAME_PIXEL = 0x08080808;
+
+constexpr int INACTIVE_FOREGROUND_BLEND = 40;
+constexpr int BUTTON_HOVER_BLEND = 10;
+constexpr int BUTTON_PRESSED_BLEND = 20;
+constexpr int CLOSE_BUTTON_PRESSED_BLEND = 60;
+constexpr int ACCENT_FRAME_BLEND = 8;
+
 constexpr DWORD FADE_MS = 180;
 
 // Unlikely to clash hopefully.
 constexpr UINT_PTR FADE_TIMER = 0x53504C54;
+
+struct CaptionPalette {
+    COLORREF background;
+    COLORREF foreground;
+    COLORREF inactiveForeground;
+};
+
+struct CaptionButtonPalette {
+    COLORREF restGlyph;
+    COLORREF mainGlyph;
+    COLORREF mainBackground;
+};
 
 enum CaptionButton {
     BUTTON_NONE = -1,
@@ -46,6 +78,11 @@ struct TitleBarTheme {
     bool accent;
     COLORREF active;
     COLORREF inactive;
+};
+
+struct FramePalette {
+    uint32_t outer;
+    uint32_t inner;
 };
 
 struct State {
@@ -80,16 +117,16 @@ struct State {
 /// Utils
 
 int Scale(const State* s, int value) {
-    return MulDiv(value, s->dpi, 96);
+    return MulDiv(value, s->dpi, DPI_SCALE);
 }
 
-// Scales a length of a 96 DPI pixel.
+// Scales a length of a scaled DPI pixel.
 int Scale10(const State* s, int tenths) {
-    return MulDiv(tenths, s->dpi, 960);
+    return MulDiv(tenths, s->dpi, DPI_SCALE_TEN);
 }
 
 int FrameThickness(const State* s) {
-    return std::max(1, int(s->dpi / 96));
+    return std::max(1, int(s->dpi / DPI_SCALE));
 }
 
 COLORREF Blend(COLORREF under, COLORREF over, int percent) {
@@ -106,6 +143,55 @@ COLORREF Blend(COLORREF under, COLORREF over, int percent) {
 
 bool IsDark(COLORREF c) {
     return GetRValue(c) * 299 + GetGValue(c) * 587 + GetBValue(c) * 114 < 128 * 1000;
+}
+
+CaptionPalette GetCaptionPalette(const State* s) {
+    COLORREF background = s->isWindowActive ? s->theme.active : s->theme.inactive;
+    COLORREF foreground = IsDark(background) ? COLOR_WHITE : COLOR_BLACK;
+
+    return {
+        background,
+        foreground,
+        Blend(background, foreground, INACTIVE_FOREGROUND_BLEND)
+    };
+}
+
+CaptionButtonPalette GetCaptionButtonPalette(const State* s, int button, bool pressed, const CaptionPalette& caption) {
+    int blend = pressed ? BUTTON_PRESSED_BLEND : BUTTON_HOVER_BLEND;
+    COLORREF mainBackground = Blend(caption.background, caption.foreground, blend);
+    COLORREF mainGlyph = caption.foreground;
+
+    if (button == BUTTON_CLOSE) {
+        mainBackground = pressed ? Blend(caption.background, CLOSE_BUTTON_ACTIVE_COLOR, CLOSE_BUTTON_PRESSED_BLEND) : CLOSE_BUTTON_ACTIVE_COLOR;
+        mainGlyph = CLOSE_BUTTON_TEXT_COLOR;
+    }
+
+    return {
+        s->isWindowActive ? caption.foreground : caption.inactiveForeground,
+        mainGlyph,
+        mainBackground
+    };
+}
+
+uint32_t OpaquePixel(COLORREF color) {
+    return 0xFF000000 | (uint32_t(GetRValue(color)) << 16) | (uint32_t(GetGValue(color)) << 8) | uint32_t(GetBValue(color));
+}
+
+FramePalette GetFramePalette(const State* s) {
+    if (s->isWindowActive && s->theme.accent) {
+        COLORREF accent = Blend(s->theme.active, DEFAULT_CAPTION_COLOR, ACCENT_FRAME_BLEND);
+        uint32_t pixel = OpaquePixel(accent);
+        return { 
+            pixel, 
+            pixel 
+        };
+    }
+
+    uint32_t pix = s->isWindowActive ? ACTIVE_FRAME_PIXEL : INACTIVE_FRAME_PIXEL;
+    return {
+        pix,
+        INNER_FRAME_PIXEL
+    };
 }
 
 void FillPixels(State* s, int x, int y, int w, int h, uint32_t colour) {
@@ -136,7 +222,7 @@ bool ReadDwmSetting(const wchar_t* name, DWORD& value) {
 }
 
 void LoadTheme(State* s) {
-    s->theme = { false, RGB(255, 255, 255), RGB(255, 255, 255) };
+    s->theme = { false, DEFAULT_CAPTION_COLOR, DEFAULT_CAPTION_COLOR };
 
     DWORD enabled = 0;
     DWORD colour = 0;
@@ -144,10 +230,11 @@ void LoadTheme(State* s) {
     // User Window Title/Border themes..
     if (ReadDwmSetting(L"ColorPrevalence", enabled) && enabled && ReadDwmSetting(L"AccentColor", colour)) {
         s->theme.accent = true;
-        s->theme.active = colour & 0xFFFFFF; // 0xAABBGGRR
+        s->theme.active = static_cast<COLORREF>(colour & 0xFFFFFF); // 0xAABBGGRR
+        s->theme.inactive = s->theme.active;
 
         if (ReadDwmSetting(L"AccentColorInactive", colour)) {
-            s->theme.inactive = colour & 0xFFFFFF;
+            s->theme.inactive = static_cast<COLORREF>(colour & 0xFFFFFF);
         }
     }
 }
@@ -318,23 +405,14 @@ void DrawCloseGlyph20(HDC dc, int x, int y, COLORREF colour) {
     }
 }
 
-void DrawCaptionButton(State* s, HDC dc, int button, COLORREF caption) {
+void DrawCaptionButton(State* s, HDC dc, int button, const CaptionPalette& caption) {
     static const int glyphLeft[BUTTON_COUNT] = { 1212, 752, 284 };
 
     RECT rect = ButtonRect(s, button);
     bool hot = s->recentButton == button && (s->pressedButton == BUTTON_NONE || s->pressedButton == button);
     bool pressed = hot && s->pressedButton == button;
 
-    COLORREF contrast = IsDark(caption) ? RGB(255, 255, 255) : RGB(0, 0, 0);
-    COLORREF restGlyph = s->isWindowActive ? contrast : Blend(caption, contrast, 40);
-    COLORREF hotGlyph = contrast;
-    COLORREF hotBack = Blend(caption, contrast, pressed ? 20 : 10);
-
-    if (button == BUTTON_CLOSE) {
-        const COLORREF red = RGB(232, 17, 35);
-        hotBack = pressed ? Blend(caption, red, 60) : red;
-        hotGlyph = RGB(255, 255, 255);
-    }
+    CaptionButtonPalette palette = GetCaptionButtonPalette(s, button, pressed, caption);
 
     int strength = hot ? 100 : 0;
     if (!hot && s->fading[button]) {
@@ -348,11 +426,11 @@ void DrawCaptionButton(State* s, HDC dc, int button, COLORREF caption) {
     }
 
     if (strength > 0) {
-        SetDCBrushColor(dc, Blend(caption, hotBack, strength));
+        SetDCBrushColor(dc, Blend(caption.background, palette.mainBackground, strength));
         FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     }
 
-    COLORREF colour = Blend(restGlyph, hotGlyph, strength);
+    COLORREF colour = Blend(palette.restGlyph, palette.mainGlyph, strength);
     int x = s->width - Scale10(s, glyphLeft[button]);
     int y = rect.top + (rect.bottom - rect.top - GlyphSize(s)) / 2;
 
@@ -378,12 +456,10 @@ void DrawCaptionButton(State* s, HDC dc, int button, COLORREF caption) {
 
 void DrawTitleBar(State* s, HDC dc) {
     RECT title = { 0, 0, s->width, s->titleBarHeight };
-    COLORREF caption = s->isWindowActive ? s->theme.active : s->theme.inactive;
-    COLORREF contrast = IsDark(caption) ? RGB(255, 255, 255) : RGB(0, 0, 0);
-
+    CaptionPalette caption = GetCaptionPalette(s);
     HGDIOBJ oldFont = GetCurrentObject(dc, OBJ_FONT);
 
-    SetDCBrushColor(dc, caption);
+    SetDCBrushColor(dc, caption.background);
     FillRect(dc, &title, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     SetBkMode(dc, TRANSPARENT);
 
@@ -413,10 +489,7 @@ void DrawTitleBar(State* s, HDC dc) {
     };
 
     SelectObject(dc, s->captionFont);
-    SetTextColor(
-        dc,
-        s->isWindowActive ? contrast : Blend(caption, contrast, 40)
-    );
+    SetTextColor(dc, s->isWindowActive ? caption.foreground : caption.inactiveForeground);
 
     DrawTextW(
         dc,
@@ -440,20 +513,10 @@ void DrawTitleBar(State* s, HDC dc) {
 
 void DrawTitleBarFrame(State* s) {
     int frame = FrameThickness(s);
-    uint32_t outer;
-    uint32_t inner;
-
-    // todo: cleanup this whole theme
-    if (s->isWindowActive && s->theme.accent) {
-        COLORREF c = Blend(s->theme.active, RGB(255, 255, 255), 8);
-        outer = inner = 0xFF000000 | (uint32_t(GetRValue(c)) << 16) | (uint32_t(GetGValue(c)) << 8) | uint32_t(GetBValue(c));
-    } else {
-        outer = s->isWindowActive ? 0xBF2F2F2F : 0x842F2F2F; // todo: premultiply macro?
-        inner = 0x08080808;
-    }
+    FramePalette palette = GetFramePalette(s);
 
     for (int i = frame - 1; i >= 0; --i) {
-        uint32_t colour = i == 0 ? outer : inner;
+        uint32_t colour = i == 0 ? palette.outer : palette.inner;
         RECT hot = {};
 
         if (i > 0 && s->recentButton != BUTTON_NONE) {
@@ -1108,50 +1171,42 @@ RECT GetBodyRect(HWND hwnd) {
 
 int Scale(HWND hwnd, int value)
 {
-    return MulDiv(value, GetDpiForWindow(hwnd), 96);
+    return MulDiv(value, GetDpiForWindow(hwnd), DPI_SCALE);
 }
 
-void MakeOpaque(const Canvas& canvas)
-{
+void MakeOpaque(const Canvas& canvas) {
     GdiFlush();
 
-    for (int y = 0; y < canvas.height; ++y)
-    {
+    for (int y = 0; y < canvas.height; ++y) {
         uint32_t* row = canvas.pixels + y * canvas.stride;
-
-        for (int x = 0; x < canvas.width; ++x)
+        for (int x = 0; x < canvas.width; ++x) {
             row[x] |= 0xFF000000;
+        }
     }
 }
 
-void CutRect(const Canvas& canvas, const RECT& rect)
-{
+void CutRect(const Canvas& canvas, const RECT& rect) {
     RECT r = Clip(canvas, rect);
-
-    for (LONG y = r.top; y < r.bottom && r.left < r.right; ++y)
-    {
+    for (LONG y = r.top; y < r.bottom && r.left < r.right; ++y) {
         uint32_t* row = canvas.pixels + y * canvas.stride;
         std::fill(row + r.left, row + r.right, 0u);
     }
 }
 
-void CutEllipse(const Canvas& canvas, const RECT& bounds)
-{
+void CutEllipse(const Canvas& canvas, const RECT& bounds) {
     float rx = (bounds.right - bounds.left) / 2.0f;
     float ry = (bounds.bottom - bounds.top) / 2.0f;
 
-    if (rx <= 0 || ry <= 0)
+    if (rx <= 0 || ry <= 0) {
         return;
+    }
 
     RECT r = Clip(canvas, bounds);
-
-    for (LONG y = r.top; y < r.bottom; ++y)
-    {
+    for (LONG y = r.top; y < r.bottom; ++y) {
         uint32_t* row = canvas.pixels + y * canvas.stride;
         float ny = (y + 0.5f - bounds.top - ry) / ry;
 
-        for (LONG x = r.left; x < r.right; ++x)
-        {
+        for (LONG x = r.left; x < r.right; ++x) {
             float nx = (x + 0.5f - bounds.left - rx) / rx;
             float d = nx * nx + ny * ny - 1;
 
@@ -1162,56 +1217,50 @@ void CutEllipse(const Canvas& canvas, const RECT& bounds)
             float slope = std::sqrt(gx * gx + gy * gy);
             float keep = slope > 0 ? 0.5f + d / slope : 0.0f;
 
-            if (keep <= 0)
+            if (keep <= 0) {
                 row[x] = 0;
-            else if (keep < 1)
+            } else if (keep < 1) {
                 row[x] = Fade(row[x], uint32_t(keep * 255 + 0.5f));
+            }
         }
     }
 }
 
-void CutRegion(const Canvas& canvas, HRGN region)
-{
+void CutRegion(const Canvas& canvas, HRGN region) {
     DWORD size = GetRegionData(region, 0, nullptr);
     auto* data = static_cast<RGNDATA*>(size ? std::malloc(size) : nullptr);
 
-    if (data && GetRegionData(region, size, data))
-    {
+    if (data && GetRegionData(region, size, data)) {
         auto* rects = reinterpret_cast<const RECT*>(data->Buffer);
-
-        for (DWORD i = 0; i < data->rdh.nCount; ++i)
+        for (DWORD i = 0; i < data->rdh.nCount; ++i) {
             CutRect(canvas, rects[i]);
+        }
     }
 
     std::free(data);
 }
 
-void CutImage(const Canvas& canvas, const RECT& dest, const Image& image)
-{
+void CutImage(const Canvas& canvas, const RECT& dest, const Image& image) {
     int64_t w = dest.right - dest.left;
     int64_t h = dest.bottom - dest.top;
 
-    if (!image.pixels || w <= 0 || h <= 0)
+    if (!image.pixels || w <= 0 || h <= 0) {
         return;
+    }
 
     RECT r = Clip(canvas, dest);
-
-    for (LONG y = r.top; y < r.bottom; ++y)
-    {
+    for (LONG y = r.top; y < r.bottom; ++y) {
         uint32_t* row = canvas.pixels + y * canvas.stride;
         int64_t v = (2 * int64_t(y - dest.top) + 1) * image.height * 128 / h - 128;
 
-        for (LONG x = r.left; x < r.right; ++x)
-        {
+        for (LONG x = r.left; x < r.right; ++x) {
             int64_t u = (2 * int64_t(x - dest.left) + 1) * image.width * 128 / w - 128;
-
             row[x] = Fade(row[x], 255 - SampleAlpha(image, u, v));
         }
     }
 }
 
-bool LoadImageFile(const wchar_t* path, Image* image)
-{
+bool LoadImageFile(const wchar_t* path, Image* image) {
     bool ok = false;
     IWICImagingFactory* factory = nullptr;
     *image = {};
@@ -1224,20 +1273,19 @@ bool LoadImageFile(const wchar_t* path, Image* image)
     if (SUCCEEDED(CoCreateInstance(
         CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
         IID_IWICImagingFactory, reinterpret_cast<void**>(&factory)
-    )))
-    {
+    ))) {
         ok = DecodeImage(factory, path, image);
         factory->Release();
     }
 
-    if (initialized)
+    if (initialized) {
         CoUninitialize();
+    }
 
     return ok;
 }
 
-void FreeImage(Image* image)
-{
+void FreeImage(Image* image) {
     std::free(image->pixels);
     *image = {};
 }
