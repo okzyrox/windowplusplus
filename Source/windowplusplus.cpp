@@ -1,0 +1,1245 @@
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include "windowplusplus.h"
+
+#include <windowsx.h>
+#include <uxtheme.h>
+#include <wincodec.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+
+#ifdef _MSC_VER
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "uxtheme.lib")
+#endif
+
+namespace wpp {
+namespace {
+
+const wchar_t* CLASS_NAME = L"WPPWindow";
+
+constexpr int BORDER_SIZE = 6;
+constexpr DWORD FADE_MS = 180;
+
+// Unlikely to clash hopefully.
+constexpr UINT_PTR FADE_TIMER = 0x53504C54;
+
+enum CaptionButton {
+    BUTTON_NONE = -1,
+    BUTTON_MINIMIZE,
+    BUTTON_MAXIMIZE,
+    BUTTON_CLOSE,
+    BUTTON_COUNT
+};
+
+struct TitleBarTheme {
+    bool accent;
+    COLORREF active;
+    COLORREF inactive;
+};
+
+struct State {
+    HWND hwnd;
+    PaintCallback paint;
+    MessageCallback message;
+    void* user;
+
+    HBITMAP bitmap;
+    uint32_t* pixels;
+    int width;
+    int height;
+    bool isRendering;
+
+    UINT dpi;
+    int titleBarHeight;
+    TitleBarTheme theme;
+    HFONT captionFont;
+    HFONT glyphFont;
+    HICON captionIcon;
+    HICON iconSource; // Not owned.
+
+    // Buttons
+    bool isWindowActive;
+    bool isTrackingMouse;
+    int recentButton;
+    int pressedButton;
+    DWORD fadeStart[BUTTON_COUNT];
+    bool fading[BUTTON_COUNT];
+};
+
+/// Utils
+
+int Scale(const State* s, int value) {
+    return MulDiv(value, s->dpi, 96);
+}
+
+// Scales a length of a 96 DPI pixel.
+int Scale10(const State* s, int tenths) {
+    return MulDiv(tenths, s->dpi, 960);
+}
+
+int FrameThickness(const State* s) {
+    return std::max(1, int(s->dpi / 96));
+}
+
+COLORREF Blend(COLORREF under, COLORREF over, int percent) {
+    auto mix = [percent](int a, int b) {
+        return (a * (100 - percent) + b * percent + 50) / 100;
+    };
+
+    return RGB(
+        mix(GetRValue(under), GetRValue(over)),
+        mix(GetGValue(under), GetGValue(over)),
+        mix(GetBValue(under), GetBValue(over))
+    );
+}
+
+bool IsDark(COLORREF c) {
+    return GetRValue(c) * 299 + GetGValue(c) * 587 + GetBValue(c) * 114 < 128 * 1000;
+}
+
+void FillPixels(State* s, int x, int y, int w, int h, uint32_t colour) {
+    int right = std::min(x + w, s->width);
+    int bottom = std::min(y + h, s->height);
+
+    for (int py = std::max(y, 0); py < bottom; ++py) {
+        for (int px = std::max(x, 0); px < right; ++px) {
+            s->pixels[py * s->width + px] = colour;
+        }
+    }
+}
+
+/// Windows Utils
+
+bool ReadDwmSetting(const wchar_t* name, DWORD& value) {
+    DWORD size = sizeof(value);
+
+    return RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\DWM",
+        name,
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &value,
+        &size
+    ) == ERROR_SUCCESS;
+}
+
+void LoadTheme(State* s) {
+    s->theme = { false, RGB(255, 255, 255), RGB(255, 255, 255) };
+
+    DWORD enabled = 0;
+    DWORD colour = 0;
+
+    // User Window Title/Border themes..
+    if (ReadDwmSetting(L"ColorPrevalence", enabled) && enabled && ReadDwmSetting(L"AccentColor", colour)) {
+        s->theme.accent = true;
+        s->theme.active = colour & 0xFFFFFF; // 0xAABBGGRR
+
+        if (ReadDwmSetting(L"AccentColorInactive", colour)) {
+            s->theme.inactive = colour & 0xFFFFFF;
+        }
+    }
+}
+
+void UpdateMetrics(State* s) {
+    s->titleBarHeight = GetSystemMetricsForDpi(SM_CYCAPTION, s->dpi);
+
+    if (!IsZoomed(s->hwnd)) { // If offscreen, then push offscreen
+        s->titleBarHeight += GetSystemMetricsForDpi(SM_CYSIZEFRAME, s->dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, s->dpi);
+    }
+}
+
+int GlyphSize(const State* s) {
+    // If only the glyphs were scaled and not fixed...
+    if (s->dpi >= 288) {
+        return 30; 
+    }
+    if (s->dpi >= 192) {
+        return 20; 
+    }
+    if (s->dpi >= 144) {
+        return 15; 
+    }
+    if (s->dpi >= 120) {
+        return 12; 
+    }
+    return 10;
+}
+
+void FreeTitleBarResources(State* s) {
+    if (s->captionFont) {
+        DeleteObject(s->captionFont);
+    }
+
+    if (s->glyphFont) {
+        DeleteObject(s->glyphFont);
+    }
+
+    if (s->captionIcon) {
+        DestroyIcon(s->captionIcon);
+    }
+
+    s->captionFont = nullptr;
+    s->glyphFont = nullptr;
+    s->captionIcon = nullptr;
+}
+
+void LoadTitleBarResources(State* s) {
+    FreeTitleBarResources(s);
+
+    NONCLIENTMETRICSW metrics = {};
+    metrics.cbSize = sizeof(metrics);
+    SystemParametersInfoForDpi(
+        SPI_GETNONCLIENTMETRICS,
+        sizeof(metrics),
+        &metrics,
+        0,
+        s->dpi
+    );
+
+    s->captionFont = CreateFontIndirectW(&metrics.lfCaptionFont);
+    s->glyphFont = CreateFontW(
+        -GlyphSize(s), 0, 0, 0,
+        FW_NORMAL,
+        FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE,
+        L"Segoe MDL2 Assets"
+    );
+
+    int iconSize = GetSystemMetricsForDpi(SM_CXSMICON, s->dpi);
+    s->captionIcon = static_cast<HICON>(CopyImage(
+        s->iconSource ? s->iconSource : LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION)),
+        IMAGE_ICON,
+        iconSize, iconSize,
+        0
+    )); // A native copy seems to have proper image filtering for alpha unlike DrawIconEx
+    // So ill just use it for now until i find a better solution
+}
+
+int IconLeft(const State* s) {
+    if (IsZoomed(s->hwnd)) {
+        return FrameThickness(s);
+    }
+
+    return FrameThickness(s) + GetSystemMetricsForDpi(SM_CXSIZEFRAME, s->dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, s->dpi);
+}
+
+RECT ButtonRect(const State* s, int button) {
+    // todo: make more dynamic from resolution maybe??
+    static const int left[BUTTON_COUNT] = { 1404, 936, 472 };
+    static const int right[BUTTON_COUNT] = { 940, 476, 8 };
+
+    bool zoomed = IsZoomed(s->hwnd);
+    int frame = FrameThickness(s);
+
+    return {
+        s->width - Scale10(s, left[button]),
+        zoomed ? 0 : std::max(1, frame / 2),
+        s->width - Scale10(s, right[button]),
+        s->titleBarHeight - (zoomed ? frame : frame / 2)
+    };
+}
+
+int ButtonAt(const State* s, int x, int y) {
+    if (y < 0 || y >= s->titleBarHeight || x >= s->width) {
+        return BUTTON_NONE;
+    }
+
+    for (int i = BUTTON_COUNT - 1; i >= 0; --i) {
+        if (x >= ButtonRect(s, i).left) {
+            return i;
+        }
+    }
+
+    return BUTTON_NONE;
+}
+
+/// Window Drawing
+
+void DrawMinimizeGlyph(const State* s, HDC dc, int x, int y, COLORREF colour) {
+    int size = GlyphSize(s);
+    int thickness = size / 10;
+    int top = y + (size - thickness) / 2; // guestimate
+
+    RECT line = { 
+        x,
+        top,
+        x + size,
+        top + thickness
+    };
+
+    SetDCBrushColor(dc, colour);
+    FillRect(dc, &line, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+}
+
+void DrawCloseGlyph20(HDC dc, int x, int y, COLORREF colour) {
+    constexpr int SIZE = 20;
+    static const int opacity[] = { 96, 78, 6 }; // from diagonal
+
+    for (int py = 0; py < SIZE; ++py) {
+        for (int px = 0; px < SIZE; ++px) {
+            int a = std::abs(px - py);
+            int b = std::abs(px + py - (SIZE - 1));
+            int distance = std::min(a, b);
+            if (distance > 2) {
+                continue;
+            }
+
+            int percent = opacity[distance];
+            int edgeX = std::min(px, SIZE - 1 - px);
+            int edgeY = std::min(py, SIZE - 1 - py);
+
+            if (edgeX + edgeY == 0) {
+                percent = 18;
+            } else if (edgeX + edgeY == 1) {
+                percent = 72;
+            }
+
+            SetPixelV(
+                dc, x + px, y + py,
+                Blend(GetPixel(dc, x + px, y + py), colour, percent)
+            );
+        }
+    }
+}
+
+void DrawCaptionButton(State* s, HDC dc, int button, COLORREF caption) {
+    static const int glyphLeft[BUTTON_COUNT] = { 1212, 752, 284 };
+
+    RECT rect = ButtonRect(s, button);
+    bool hot = s->recentButton == button && (s->pressedButton == BUTTON_NONE || s->pressedButton == button);
+    bool pressed = hot && s->pressedButton == button;
+
+    COLORREF contrast = IsDark(caption) ? RGB(255, 255, 255) : RGB(0, 0, 0);
+    COLORREF restGlyph = s->isWindowActive ? contrast : Blend(caption, contrast, 40);
+    COLORREF hotGlyph = contrast;
+    COLORREF hotBack = Blend(caption, contrast, pressed ? 20 : 10);
+
+    if (button == BUTTON_CLOSE) {
+        const COLORREF red = RGB(232, 17, 35);
+        hotBack = pressed ? Blend(caption, red, 60) : red;
+        hotGlyph = RGB(255, 255, 255);
+    }
+
+    int strength = hot ? 100 : 0;
+    if (!hot && s->fading[button]) {
+        DWORD elapsed = GetTickCount() - s->fadeStart[button];
+        if (elapsed < FADE_MS) {
+            strength = 100 - int(elapsed * 100 / FADE_MS);
+
+        } else {
+            s->fading[button] = false;
+        }
+    }
+
+    if (strength > 0) {
+        SetDCBrushColor(dc, Blend(caption, hotBack, strength));
+        FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    }
+
+    COLORREF colour = Blend(restGlyph, hotGlyph, strength);
+    int x = s->width - Scale10(s, glyphLeft[button]);
+    int y = rect.top + (rect.bottom - rect.top - GlyphSize(s)) / 2;
+
+    if (button == BUTTON_MINIMIZE) {
+        DrawMinimizeGlyph(s, dc, x, y, colour);
+        return;
+    }
+
+    if (button == BUTTON_CLOSE && GlyphSize(s) == 20) {
+        DrawCloseGlyph20(dc, x, y, colour);
+        return;
+    }
+
+    wchar_t glyph = L'\xE8BB'; // Minimize
+    if (button == BUTTON_MAXIMIZE) {
+        glyph = IsZoomed(s->hwnd) ? L'\xE923' : L'\xE922';
+    } // Maximize/Restore
+
+    SelectObject(dc, s->glyphFont);
+    SetTextColor(dc, colour);
+    TextOutW(dc, x, y, &glyph, 1);
+}
+
+void DrawTitleBar(State* s, HDC dc) {
+    RECT title = { 0, 0, s->width, s->titleBarHeight };
+    COLORREF caption = s->isWindowActive ? s->theme.active : s->theme.inactive;
+    COLORREF contrast = IsDark(caption) ? RGB(255, 255, 255) : RGB(0, 0, 0);
+
+    HGDIOBJ oldFont = GetCurrentObject(dc, OBJ_FONT);
+
+    SetDCBrushColor(dc, caption);
+    FillRect(dc, &title, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    SetBkMode(dc, TRANSPARENT);
+
+    int iconSize = GetSystemMetricsForDpi(SM_CXSMICON, s->dpi);
+    int captionHeight = GetSystemMetricsForDpi(SM_CYCAPTION, s->dpi);
+    int x = IconLeft(s);
+
+    // Window Icon
+    int contentTop = (s->titleBarHeight - captionHeight) / 2;
+    DrawIconEx(
+        dc,
+        x,
+        contentTop + (captionHeight - iconSize) / 2,
+        s->captionIcon,
+        iconSize, iconSize,
+        0, nullptr, DI_NORMAL
+    );
+    // Window Title
+    wchar_t text[256] = L"";
+    GetWindowTextW(s->hwnd, text, 256);
+
+    RECT textRect = {
+        x + iconSize + Scale10(s, 20),
+        contentTop,
+        ButtonRect(s, BUTTON_MINIMIZE).left - Scale(s, 4),
+        contentTop + captionHeight
+    };
+
+    SelectObject(dc, s->captionFont);
+    SetTextColor(
+        dc,
+        s->isWindowActive ? contrast : Blend(caption, contrast, 40)
+    );
+
+    DrawTextW(
+        dc,
+        text,
+        -1,
+        &textRect,
+        DT_SINGLELINE |
+        DT_VCENTER |
+        DT_LEFT |
+        DT_NOPREFIX |
+        DT_END_ELLIPSIS
+    );
+
+    // Buttons!!
+    for (int i = 0; i < BUTTON_COUNT; ++i) {
+        DrawCaptionButton(s, dc, i, caption);
+    }
+
+    SelectObject(dc, oldFont);
+}
+
+void DrawTitleBarFrame(State* s) {
+    int frame = FrameThickness(s);
+    uint32_t outer;
+    uint32_t inner;
+
+    // todo: cleanup this whole theme
+    if (s->isWindowActive && s->theme.accent) {
+        COLORREF c = Blend(s->theme.active, RGB(255, 255, 255), 8);
+        outer = inner = 0xFF000000 | (uint32_t(GetRValue(c)) << 16) | (uint32_t(GetGValue(c)) << 8) | uint32_t(GetBValue(c));
+    } else {
+        outer = s->isWindowActive ? 0xBF2F2F2F : 0x842F2F2F; // todo: premultiply macro?
+        inner = 0x08080808;
+    }
+
+    for (int i = frame - 1; i >= 0; --i) {
+        uint32_t colour = i == 0 ? outer : inner;
+        RECT hot = {};
+
+        if (i > 0 && s->recentButton != BUTTON_NONE) {
+            hot = ButtonRect(s, s->recentButton);
+        }
+
+        if (i >= hot.top && hot.right > hot.left) {   
+            // Show through on edges if highlighted
+            FillPixels(s, 0, i, hot.left, 1, colour);
+            FillPixels(s, hot.right, i, s->width - hot.right, 1, colour);
+        } else {
+            FillPixels(s, 0, i, s->width, 1, colour);
+        }
+
+        FillPixels(s, i, i, 1, s->titleBarHeight - i, colour);
+        FillPixels(s, s->width - 1 - i, i, 1, s->titleBarHeight - i, colour);
+    }
+}
+
+void CreateBuffer(State* s, int w, int h) {
+    if (s->bitmap) {
+        DeleteObject(s->bitmap);
+    }
+
+    s->bitmap = nullptr;
+    s->pixels = nullptr;
+    s->width = w;
+    s->height = h;
+
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    s->bitmap = CreateDIBSection(
+        nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0
+    );
+    s->pixels = static_cast<uint32_t*>(bits);
+}
+
+int BodyHeight(const State* s) {
+    return std::max(0, s->height - s->titleBarHeight);
+}
+
+void DrawBody(State* s, HDC dc) {
+    int bodyHeight = BodyHeight(s);
+    if (bodyHeight == 0) {
+        return;
+    }
+
+    if (!s->paint) {
+        FillPixels(
+            s, 0, s->titleBarHeight, s->width, bodyHeight, 0xFFFFFFFF
+        );
+
+        return;
+    }
+
+    Canvas canvas = {
+        s->pixels + s->titleBarHeight * s->width,
+        s->width,
+        bodyHeight,
+        s->width,
+        dc,
+        s->dpi
+    };
+
+    int saved = SaveDC(dc);
+    SetViewportOrgEx(dc, 0, s->titleBarHeight, nullptr);
+    IntersectClipRect(dc, 0, 0, s->width, bodyHeight);
+
+    s->paint(s->hwnd, canvas, s->user);
+    RestoreDC(dc, saved);
+    GdiFlush();
+}
+
+/// Window Logic
+
+void Render(State* s) {
+    // The callback may itself want a redraw.
+    if (!s->pixels || s->isRendering || IsIconic(s->hwnd)) {
+        return;
+    }
+
+    // Mid-resize, UpdateLayeredWindow would restore the old size so we gotta account
+    RECT window;
+    GetWindowRect(s->hwnd, &window);
+
+    if (window.right - window.left != s->width || window.bottom - window.top != s->height) {
+        return;
+    }
+
+    s->isRendering = true; // Only rerender if matching
+
+    HDC dc = CreateCompatibleDC(nullptr);
+    HGDIOBJ old = SelectObject(dc, s->bitmap);
+
+    DrawBody(s, dc);
+    DrawTitleBar(s, dc);
+
+    GdiFlush();
+
+    // undefined by default.... :(
+    int titleRows = std::min(s->titleBarHeight, s->height);
+    for (int i = 0; i < titleRows * s->width; ++i) {
+        s->pixels[i] |= 0xFF000000;
+    }
+
+    if (!IsZoomed(s->hwnd)) {
+        DrawTitleBarFrame(s);
+    }
+
+    POINT source = { 0, 0 };
+    SIZE size = { s->width, s->height };
+
+    BLENDFUNCTION blend = {};
+    blend.BlendOp = AC_SRC_OVER;
+    blend.SourceConstantAlpha = 255;
+    blend.AlphaFormat = AC_SRC_ALPHA;
+
+    UpdateLayeredWindow(
+        s->hwnd, nullptr, nullptr, &size,
+        dc, &source, 0, &blend, ULW_ALPHA
+    );
+
+    SelectObject(dc, old);
+    DeleteDC(dc);
+
+    s->isRendering = false;
+}
+
+void SetHotButton(State* s, int button) {
+    if (button == s->recentButton) {
+        return;
+    }
+
+    if (s->recentButton != BUTTON_NONE) {
+        s->fading[s->recentButton] = true;
+        s->fadeStart[s->recentButton] = GetTickCount();
+        SetTimer(s->hwnd, FADE_TIMER, 16, nullptr);
+    }
+
+    if (button != BUTTON_NONE) {
+        s->fading[button] = false;
+    }
+
+    s->recentButton = button;
+    Render(s);
+}
+
+LRESULT CheckHit(State* s, LPARAM lParam) {
+    POINT p = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+    ScreenToClient(s->hwnd, &p);
+
+    bool zoomed = IsZoomed(s->hwnd);
+    int edge = zoomed ? 0 : Scale(s, BORDER_SIZE);
+    int frame = zoomed ? 0 : FrameThickness(s);
+
+    if (p.y >= frame && p.x < s->width - frame && ButtonAt(s, p.x, p.y) != BUTTON_NONE) {
+        return HTCLIENT;
+    }
+
+    bool left = p.x < edge;
+    bool right = p.x >= s->width - edge;
+
+    if (p.y < edge) {
+        return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+    }
+
+    if (p.y >= s->height - edge) {
+        return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+    }
+
+    if (left) {
+        return HTLEFT;
+    }
+
+    if (right) {
+        return HTRIGHT;
+    }
+
+    if (p.y < s->titleBarHeight) {
+        int iconRight = IconLeft(s) + GetSystemMetricsForDpi(SM_CXSMICON, s->dpi);
+        return p.x < iconRight ? HTSYSMENU : HTCAPTION;
+    }
+
+    return HTCLIENT;
+}
+
+// With WS_CAPTION, windows likes to be a pain in the ass
+// and paired with borderless it decides to add an invisible frame to the window offscreen
+// which gets in the way of our titlebar....
+void LimitSize(State* s, MINMAXINFO* info) {
+    info->ptMinTrackSize.x = Scale(s, 200);
+    info->ptMinTrackSize.y = Scale(s, 80);
+
+    // Cut off by borderless size on task bar
+    // Otherwise it can be dragged offscreen and wouldnt be restorable
+    MONITORINFO monitor = {};
+    monitor.cbSize = sizeof(monitor);
+
+    if (GetMonitorInfoW(MonitorFromWindow(s->hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        const RECT& work = monitor.rcWork;
+
+        info->ptMaxPosition.x = work.left - monitor.rcMonitor.left;
+        info->ptMaxPosition.y = work.top - monitor.rcMonitor.top;
+        info->ptMaxSize.x = work.right - work.left;
+
+        // invisible frame
+        info->ptMaxSize.y = work.bottom - work.top - 1;
+    }
+}
+
+void ReleaseButton(State* s, int x, int y) {
+    int pressed = s->pressedButton;
+    bool clicked = ButtonAt(s, x, y) == pressed;
+    HWND hwnd = s->hwnd;
+
+    s->pressedButton = BUTTON_NONE;
+    ReleaseCapture();
+
+    if (!clicked) {
+        Render(s);
+    } else if (pressed == BUTTON_CLOSE) {
+        Render(s);
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    } else {
+        s->recentButton = BUTTON_NONE;
+        if (pressed == BUTTON_MINIMIZE) {
+            ShowWindow(hwnd, SW_MINIMIZE);
+        } else {
+            ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+        }
+    }
+}
+
+/// Window Events
+LRESULT HandleMessage(State* s, UINT msg, WPARAM wParam, LPARAM lParam) {
+    HWND hwnd = s->hwnd;
+
+    switch (msg) {
+        case WM_NCCALCSIZE:
+            return 0;
+
+        case WM_NCACTIVATE:
+            s->isWindowActive = wParam != FALSE;
+            Render(s);
+
+            // "Do not draw classic frame"
+            // Why does this still exist ?
+            return DefWindowProcW(hwnd, msg, wParam, -1);
+
+        case WM_NCHITTEST:
+            return CheckHit(s, lParam);
+
+        case WM_GETMINMAXINFO:
+            LimitSize(s, reinterpret_cast<MINMAXINFO*>(lParam));
+            return 0;
+
+        case WM_SIZE: {
+            int w = LOWORD(lParam);
+            int h = HIWORD(lParam);
+
+            if (wParam != SIZE_MINIMIZED && w > 0 && h > 0) {
+                UpdateMetrics(s);
+                CreateBuffer(s, w, h);
+                Render(s);
+            }
+
+            return 0;
+        }
+
+        case WM_DPICHANGED: {
+            s->dpi = HIWORD(wParam);
+            LoadTitleBarResources(s);
+            UpdateMetrics(s);
+
+            const RECT* r = reinterpret_cast<const RECT*>(lParam);
+            SetWindowPos(
+                hwnd, nullptr,
+                r->left, r->top,
+                r->right - r->left,
+                r->bottom - r->top,
+                SWP_NOZORDER | SWP_NOACTIVATE
+            );
+
+            return 0;
+        }
+
+        case WM_SETTINGCHANGE:
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            LoadTheme(s);
+            Render(s);
+            break;
+
+        case WM_SETTEXT: {
+            LRESULT result = DefWindowProcW(hwnd, msg, wParam, lParam);
+            Render(s);
+            return result;
+        }
+
+        case WM_SETICON: {
+            LRESULT result = DefWindowProcW(hwnd, msg, wParam, lParam);
+            if (wParam == ICON_SMALL) {
+                s->iconSource = reinterpret_cast<HICON>(lParam);
+                LoadTitleBarResources(s);
+                Render(s);
+            }
+
+            return result;
+        }
+
+        case WM_TIMER:
+            if (wParam == FADE_TIMER) {
+                Render(s);
+
+                // Clear fade
+                if (std::none_of( s->fading, s->fading + BUTTON_COUNT, 
+                    [](bool f) { 
+                        return f; 
+                    }
+                )) {
+                    KillTimer(hwnd, FADE_TIMER);
+                }
+
+                return 0;
+            }
+
+            break;
+
+        case WM_MOUSEMOVE: {
+            if (!s->isTrackingMouse) {
+                TRACKMOUSEEVENT track = {};
+                track.cbSize = sizeof(track);
+                track.dwFlags = TME_LEAVE;
+                track.hwndTrack = hwnd;
+                s->isTrackingMouse = TrackMouseEvent(&track);
+            }
+
+            SetHotButton(s, ButtonAt(
+                s, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)
+            ));
+
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            s->isTrackingMouse = false;
+            SetHotButton(s, BUTTON_NONE);
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            s->pressedButton = BUTTON_NONE;
+            Render(s);
+            return 0;
+
+        case WM_LBUTTONDOWN: {
+            int button = ButtonAt(
+                s, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)
+            );
+
+            if (button != BUTTON_NONE) {
+                SetHotButton(s, button);
+                SetCapture(hwnd);
+                s->pressedButton = button;
+                Render(s);
+                return 0;
+            }
+
+            break;
+        }
+
+        case WM_LBUTTONUP:
+            if (s->pressedButton != BUTTON_NONE) {
+                ReleaseButton(
+                    s, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)
+                );
+
+                return 0;
+            }
+
+            break;
+    }
+
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+State* StoredState(HWND hwnd) {
+    return reinterpret_cast<State*>(GetWindowLongPtrW(hwnd, 0));
+}
+
+State* CreateState(HWND hwnd, const Options& options) {
+    // Hacky allocation outside of C++rt
+    State* s = static_cast<State*>(std::calloc(1, sizeof(State)));
+    if (!s) {
+        return nullptr;
+    }
+
+    s->hwnd = hwnd;
+    s->paint = options.paint;
+    s->message = options.message;
+    s->user = options.user;
+    s->iconSource = options.icon;
+    s->recentButton = BUTTON_NONE;
+    s->pressedButton = BUTTON_NONE;
+    s->dpi = GetDpiForWindow(hwnd);
+
+    LoadTheme(s);
+    LoadTitleBarResources(s);
+    UpdateMetrics(s);
+
+    return s;
+}
+
+LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        State* s = CreateState(
+            hwnd, *static_cast<const Options*>(create->lpCreateParams)
+        );
+
+        if (!s) {
+            return FALSE;
+        }
+
+        SetWindowLongPtrW(hwnd, 0, reinterpret_cast<LONG_PTR>(s));
+    }
+
+    State* s = StoredState(hwnd);
+    // If before WM_NCCREATE:
+    if (!s) {
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    LRESULT result = 0;
+    bool handled = s->message && s->message(hwnd, msg, wParam, lParam, &result, s->user);
+
+    // Destroyed? Goodbye!
+    s = StoredState(hwnd);
+
+    // Handle by default if not handled.
+    if (!handled) {
+        result = s ? HandleMessage(s, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+    if (msg == WM_NCDESTROY && s) {
+        SetWindowLongPtrW(hwnd, 0, 0);
+        FreeTitleBarResources(s);
+
+        if (s->bitmap) {
+            DeleteObject(s->bitmap);
+        }
+
+        std::free(s);
+    }
+
+    return result;
+}
+
+uint32_t Fade(uint32_t pixel, uint32_t keep) {
+    uint32_t result = 0;
+    for (int shift = 0; shift < 32; shift += 8) {
+        result |= (((pixel >> shift & 255) * keep + 127) / 255) << shift;
+    }
+
+    return result;
+}
+
+RECT Clip(const Canvas& canvas, const RECT& r) {
+    return {
+        std::max(r.left, 0L),
+        std::max(r.top, 0L),
+        std::min(r.right, LONG(canvas.width)),
+        std::min(r.bottom, LONG(canvas.height))
+    };
+}
+
+uint32_t SampleAlpha(const Image& image, int64_t x, int64_t y) {
+    x = std::max<int64_t>(0, std::min(x, int64_t(image.width - 1) * 256));
+    y = std::max<int64_t>(0, std::min(y, int64_t(image.height - 1) * 256));
+
+    int x0 = int(x >> 8);
+    int y0 = int(y >> 8);
+    int x1 = std::min(x0 + 1, image.width - 1);
+    int y1 = std::min(y0 + 1, image.height - 1);
+    uint32_t fx = uint32_t(x & 255);
+    uint32_t fy = uint32_t(y & 255);
+
+    auto alpha = [&](int ix, int iy) {
+        return image.pixels[iy * image.width + ix] >> 24;
+    };
+
+    uint32_t top = alpha(x0, y0) * (256 - fx) + alpha(x1, y0) * fx;
+    uint32_t bottom = alpha(x0, y1) * (256 - fx) + alpha(x1, y1) * fx;
+
+    // Bilinear alpha at 1/256ths of a pixel
+    return (top * (256 - fy) + bottom * fy + 32768) >> 16;
+}
+
+bool DecodeImage(IWICImagingFactory* factory, const wchar_t* path, Image* image) {
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICBitmapSource* source = nullptr;
+    UINT w = 0;
+    UINT h = 0;
+    uint32_t* pixels = nullptr;
+
+    // Cursed...
+    bool ok =
+        // Try to get decoder
+        SUCCEEDED(factory->CreateDecoderFromFilename(
+            path, nullptr, GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand, &decoder
+        )) &&
+        // Validate decodeable image
+        SUCCEEDED(decoder->GetFrame(0, &frame)) && // todo: animatable images? although you can re-cut per frame 
+        SUCCEEDED(WICConvertBitmapSource(
+            GUID_WICPixelFormat32bppPBGRA, frame, &source
+        )) &&
+        // Clamp size check
+        SUCCEEDED(source->GetSize(&w, &h)) &&
+        w > 0 && h > 0 && w <= 0x7FFFFFFF / 4 / h;
+
+    if (ok) {
+        pixels = static_cast<uint32_t*>(std::malloc(size_t(w) * h * 4));
+    }
+
+    ok = pixels && SUCCEEDED(source->CopyPixels(
+        nullptr, w * 4, w * h * 4, reinterpret_cast<BYTE*>(pixels)
+    ));
+
+    if (ok) {
+        *image = { pixels, int(w), int(h) };
+    } else {
+        std::free(pixels);
+    }
+
+    if (source) {
+        source->Release();
+    }
+
+    if (frame) {
+        frame->Release();
+    }
+
+    if (decoder) {
+        decoder->Release();
+    }
+
+    return ok;
+}
+
+State* GetState(HWND hwnd) {
+    auto proc = reinterpret_cast<WNDPROC>(
+        GetClassLongPtrW(hwnd, GCLP_WNDPROC)
+    );
+
+    return proc == WindowProc ? StoredState(hwnd) : nullptr;
+}
+
+} /// End Global Namespace
+
+bool EnableDPIAwareness() {
+    return SetProcessDpiAwarenessContext(
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    );
+}
+
+HWND CreateWPPWindow(const Options& options) {
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = WindowProc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
+    wc.lpszClassName = CLASS_NAME;
+    wc.cbWndExtra = sizeof(State*);
+
+    // todo: support multiple windows with the same class name
+    WNDCLASSW existing = {};
+    if (!RegisterClassW(&wc) && (!GetClassInfoW(instance, CLASS_NAME, &existing) || existing.lpfnWndProc != WindowProc)) {
+        return nullptr;
+    }
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_LAYERED | (options.topmost ? WS_EX_TOPMOST : 0),
+        CLASS_NAME,
+        options.title,
+        WS_POPUP |
+        WS_CAPTION | // Needed for animations
+        WS_SYSMENU |
+        WS_THICKFRAME |
+        WS_MINIMIZEBOX |
+        WS_MAXIMIZEBOX,
+        options.x, options.y,
+        options.width, options.height,
+        nullptr,
+        nullptr,
+        instance,
+        const_cast<Options*>(&options)
+    );
+
+    if (!hwnd) {
+        return nullptr;
+    }
+
+    // WS_CAPTION adds rounded corners somehow? so we need to adjust.
+    SetWindowTheme(hwnd, L"", L"");
+
+    // Adjust for DPI.
+    SetWindowPos(
+        hwnd, nullptr, 0, 0,
+        Scale(hwnd, options.width),
+        Scale(hwnd, options.height),
+        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+    );
+
+    State* s = GetState(hwnd);
+    if (s && !s->pixels) {
+        RECT client;
+        GetClientRect(hwnd, &client);
+        CreateBuffer(s, client.right, client.bottom);
+        Render(s);
+    }
+
+    return hwnd;
+}
+
+void Redraw(HWND hwnd) {
+    if (State* s = GetState(hwnd)) {
+        Render(s);
+    }
+}
+
+RECT GetBodyRect(HWND hwnd) {
+    State* s = GetState(hwnd);
+
+    if (!s) {
+        return {};
+    }
+
+    return {
+        0,
+        s->titleBarHeight,
+        s->width,
+        s->titleBarHeight + BodyHeight(s)
+    };
+}
+
+int Scale(HWND hwnd, int value)
+{
+    return MulDiv(value, GetDpiForWindow(hwnd), 96);
+}
+
+void MakeOpaque(const Canvas& canvas)
+{
+    GdiFlush();
+
+    for (int y = 0; y < canvas.height; ++y)
+    {
+        uint32_t* row = canvas.pixels + y * canvas.stride;
+
+        for (int x = 0; x < canvas.width; ++x)
+            row[x] |= 0xFF000000;
+    }
+}
+
+void CutRect(const Canvas& canvas, const RECT& rect)
+{
+    RECT r = Clip(canvas, rect);
+
+    for (LONG y = r.top; y < r.bottom && r.left < r.right; ++y)
+    {
+        uint32_t* row = canvas.pixels + y * canvas.stride;
+        std::fill(row + r.left, row + r.right, 0u);
+    }
+}
+
+void CutEllipse(const Canvas& canvas, const RECT& bounds)
+{
+    float rx = (bounds.right - bounds.left) / 2.0f;
+    float ry = (bounds.bottom - bounds.top) / 2.0f;
+
+    if (rx <= 0 || ry <= 0)
+        return;
+
+    RECT r = Clip(canvas, bounds);
+
+    for (LONG y = r.top; y < r.bottom; ++y)
+    {
+        uint32_t* row = canvas.pixels + y * canvas.stride;
+        float ny = (y + 0.5f - bounds.top - ry) / ry;
+
+        for (LONG x = r.left; x < r.right; ++x)
+        {
+            float nx = (x + 0.5f - bounds.left - rx) / rx;
+            float d = nx * nx + ny * ny - 1;
+
+            // Roughly distance to edge in pixels
+            // ellipses suck
+            float gx = 2 * nx / rx;
+            float gy = 2 * ny / ry;
+            float slope = std::sqrt(gx * gx + gy * gy);
+            float keep = slope > 0 ? 0.5f + d / slope : 0.0f;
+
+            if (keep <= 0)
+                row[x] = 0;
+            else if (keep < 1)
+                row[x] = Fade(row[x], uint32_t(keep * 255 + 0.5f));
+        }
+    }
+}
+
+void CutRegion(const Canvas& canvas, HRGN region)
+{
+    DWORD size = GetRegionData(region, 0, nullptr);
+    auto* data = static_cast<RGNDATA*>(size ? std::malloc(size) : nullptr);
+
+    if (data && GetRegionData(region, size, data))
+    {
+        auto* rects = reinterpret_cast<const RECT*>(data->Buffer);
+
+        for (DWORD i = 0; i < data->rdh.nCount; ++i)
+            CutRect(canvas, rects[i]);
+    }
+
+    std::free(data);
+}
+
+void CutImage(const Canvas& canvas, const RECT& dest, const Image& image)
+{
+    int64_t w = dest.right - dest.left;
+    int64_t h = dest.bottom - dest.top;
+
+    if (!image.pixels || w <= 0 || h <= 0)
+        return;
+
+    RECT r = Clip(canvas, dest);
+
+    for (LONG y = r.top; y < r.bottom; ++y)
+    {
+        uint32_t* row = canvas.pixels + y * canvas.stride;
+        int64_t v = (2 * int64_t(y - dest.top) + 1) * image.height * 128 / h - 128;
+
+        for (LONG x = r.left; x < r.right; ++x)
+        {
+            int64_t u = (2 * int64_t(x - dest.left) + 1) * image.width * 128 / w - 128;
+
+            row[x] = Fade(row[x], 255 - SampleAlpha(image, u, v));
+        }
+    }
+}
+
+bool LoadImageFile(const wchar_t* path, Image* image)
+{
+    bool ok = false;
+    IWICImagingFactory* factory = nullptr;
+    *image = {};
+    
+    // might fail
+    bool initialized = SUCCEEDED(
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)
+    );
+
+    if (SUCCEEDED(CoCreateInstance(
+        CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+        IID_IWICImagingFactory, reinterpret_cast<void**>(&factory)
+    )))
+    {
+        ok = DecodeImage(factory, path, image);
+        factory->Release();
+    }
+
+    if (initialized)
+        CoUninitialize();
+
+    return ok;
+}
+
+void FreeImage(Image* image)
+{
+    std::free(image->pixels);
+    *image = {};
+}
+
+} /// End WPP Namespace

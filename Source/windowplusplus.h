@@ -1,0 +1,94 @@
+#pragma once
+
+#include <windows.h>
+#include <cstdint>
+
+namespace wpp {
+
+// The content drawn to the window.
+struct Canvas {
+    uint32_t* pixels; // Top-down premultiplied 0xAARRGGBB.
+    int width;
+    int height;
+    int stride; // BitStride in px
+    HDC dc;
+    UINT dpi;
+};
+
+// Must fill the whole canvas
+// Pixels with zero alpha are invisible and events pass through below.
+using PaintCallback = void (*)(HWND hwnd, const Canvas& canvas, void* user);
+
+// Runs before the wpp handling. Return true to skip that and return *result from the proc.
+using MessageCallback = bool (*)(
+    HWND hwnd,
+    UINT msg,
+    WPARAM wParam,
+    LPARAM lParam,
+    LRESULT* result,
+    void* user
+);
+
+struct Options {
+    const wchar_t* title = L"";
+    HICON icon = nullptr;
+
+    int x = 200;
+    int y = 150;
+    // Scaled by DPI.
+    int width = 600;
+    int height = 400;
+    bool topmost = false;
+
+    PaintCallback paint = nullptr;
+    MessageCallback message = nullptr;
+    void* user = nullptr;
+};
+
+/// General:
+
+// Set DPI awareness for the window. Call before creating any windows!
+bool EnableDPIAwareness();
+
+// Creates a window with the given options to handle it. Will return `nullptr` on failure.
+HWND CreateWPPWindow(const Options& options);
+
+// Request that the window be redrawn, via wpp.
+void Redraw(HWND hwnd);
+
+// Get the rectangle of the body (canvas) area in window coordinates.
+RECT GetBodyRect(HWND hwnd);
+
+// Converts DPI pixels to physical pixel values.
+int Scale(HWND hwnd, int value);
+
+struct Image {
+    uint32_t* pixels = nullptr; // Same as Canvas.
+    int width = 0;
+    int height = 0;
+};
+
+/// Utility:
+
+// Load a natively supported image into memory. (PNG, BMP, GIF, JPEG / anything WIC supports)
+bool LoadImageFile(const wchar_t* path, Image* image);
+
+// Free image memory.
+void FreeImage(Image* image);
+
+// Set whether the window is opaque or should support transparency on pixels.
+void MakeOpaque(const Canvas& canvas);
+
+// Cuts a rectangle from the canvas, making it transparent.
+void CutRect(const Canvas& canvas, const RECT& rect);
+
+// Cuts an ellipse from the canvas, making it transparent.
+void CutEllipse(const Canvas& canvas, const RECT& bounds);
+
+// Cuts a specific window region from the canvas, making it transparent.
+void CutRegion(const Canvas& canvas, HRGN region);
+
+// Places an image over the canvas and cuts out the alpha channel, making it transparent.
+void CutImage(const Canvas& canvas, const RECT& dest, const Image& image);
+
+}
