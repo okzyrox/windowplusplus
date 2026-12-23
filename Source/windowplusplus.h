@@ -40,7 +40,8 @@ struct Options {
     int height = 400;
     bool topmost = false;
 
-    PaintCallback paint = nullptr;
+    PaintCallback paint = nullptr; // Runs before Titlebar for the canvas body.
+    PaintCallback overlay = nullptr; // Runs after both Painting & internal Titlebar drawing
     MessageCallback message = nullptr;
     void* user = nullptr;
 };

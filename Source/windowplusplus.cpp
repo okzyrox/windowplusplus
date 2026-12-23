@@ -88,6 +88,7 @@ struct FramePalette {
 struct State {
     HWND hwnd;
     PaintCallback paint;
+    PaintCallback overlay;
     MessageCallback message;
     void* user;
 
@@ -597,6 +598,26 @@ void DrawBody(State* s, HDC dc) {
     GdiFlush();
 }
 
+void DrawOverlay(State* s, HDC dc) {
+    if (!s->overlay) {
+        return;
+    }
+
+    Canvas canvas = {
+        s->pixels,
+        s->width,
+        s->height,
+        s->width,
+        dc,
+        s->dpi
+    };
+
+    int saved = SaveDC(dc);
+    s->overlay(s->hwnd, canvas, s->user);
+    RestoreDC(dc, saved);
+    GdiFlush();
+}
+
 /// Window Logic
 
 void Render(State* s) {
@@ -632,6 +653,7 @@ void Render(State* s) {
     if (!IsZoomed(s->hwnd)) {
         DrawTitleBarFrame(s);
     }
+    DrawOverlay(s, dc);
 
     POINT source = { 0, 0 };
     SIZE size = { s->width, s->height };
@@ -921,6 +943,7 @@ State* CreateState(HWND hwnd, const Options& options) {
 
     s->hwnd = hwnd;
     s->paint = options.paint;
+    s->overlay = options.overlay;
     s->message = options.message;
     s->user = options.user;
     s->iconSource = options.icon;
