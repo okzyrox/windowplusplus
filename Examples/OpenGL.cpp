@@ -281,6 +281,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int nCmdShow) {
 
     wpp::Options options;
     options.title = title;
+    options.titlePosition = wpp::TitlePosition::Center;
     options.topmost = true;
     options.paint = PaintBody;
     options.message = OnMessage;

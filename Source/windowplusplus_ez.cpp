@@ -18,7 +18,9 @@ namespace { // Begin Global Namespace
 const wchar_t* VIEW_PROP = L"WPPSplitView";
 
 /// Scaled by DPI
-constexpr int BLANK_WIDTH = 4; // Always empty, between the title and the buttons
+/// Always empty
+constexpr int ICON_BLANK_WIDTH = 2; // Between the icon and the title
+constexpr int BUTTONS_BLANK_WIDTH = 4; // Between the title and the buttons
 
 struct Part {
     POINT offset;
@@ -40,6 +42,7 @@ struct SplitView {
     Grid grid;
     Grid awaitedGrid;
     bool splitTitleBar;
+    TitlePosition titlePosition;
     int topOrder;
 
     bool isCreating;
@@ -137,27 +140,33 @@ RECT TitleRect(const SplitView* v, int column) {
 }
 
 void AddWholeTitleBar(const SplitView* v, PieceList* list) {
-    RECT left = GetBodyRect(v->hwnd);
-    left.bottom = left.top;
-    left.top = 0;
+    RECT bar = GetBodyRect(v->hwnd);
+    bar.bottom = bar.top;
+    bar.top = 0;
 
-    RECT right = left;
-    left.right = std::max(1L, GetButtonsRect(v->hwnd).left);
-    right.left = left.right;
-
-    RECT blank = left;
-    blank.left = std::max(0L, blank.right - Scale(v->hwnd, BLANK_WIDTH));
-
+    LONG titleLeft = std::max(1L, GetTitleRect(v->hwnd).left);
+    LONG titleRight = std::max(titleLeft, GetButtonsRect(v->hwnd).left);
     LONG gaps = v->grid.gap.cx * (v->grid.columns - 1);
-    LONG step = blank.right - blank.left;
+    LONG titleOffset = v->titlePosition == TitlePosition::Center ? gaps / 2 : 0;
 
-    AddPiece(list, left, {});
-    for (LONG x = 0; x < gaps; x += step) {
-        // Blanks between the gaps of the titlebar
-        // Looks.... cursed but i think its funny
-        AddPiece(list, blank, { std::min(x + step, gaps), 0 });
-    }
-    AddPiece(list, right, { gaps, 0 });
+    auto addSlice = [&](LONG left, LONG right, LONG offset) {
+        AddPiece(list, { left, bar.top, right, bar.bottom }, { offset, 0 });
+    };
+
+    // Blanks between the gaps of the titlebar
+    // Looks.... cursed but i think its funny
+    auto fillGap = [&](LONG right, int width, LONG from, LONG to) {
+        LONG step = std::max(1, Scale(v->hwnd, width));
+        for (LONG x = from; x < to; x += step) {
+            addSlice(std::max(0L, right - step), right, std::min(x + step, to));
+        }
+    };
+
+    addSlice(0, titleLeft, 0);
+    fillGap(titleLeft, ICON_BLANK_WIDTH, 0, titleOffset);
+    addSlice(titleLeft, titleRight, titleOffset);
+    fillGap(titleRight, BUTTONS_BLANK_WIDTH, titleOffset, gaps);
+    addSlice(titleRight, bar.right, gaps);
 }
 
 bool IsSplit(const Grid& grid) {
@@ -334,6 +343,7 @@ HWND CreateBasicSplittableWindow(const Options& options, const SplitOptions& spl
     v->message = options.message;
     v->user = options.user;
     v->splitTitleBar = split.splitTitleBar;
+    v->titlePosition = options.titlePosition;
     v->isCreating = true;
 
     int columns = std::max(1, split.columns);

@@ -133,6 +133,7 @@ struct State {
     HFONT glyphFont;
     HICON captionIcon;
     HICON iconSource; // Not owned.
+    TitlePosition titlePosition;
 
     // Buttons
     bool isWindowActive;
@@ -418,6 +419,16 @@ int ButtonsLeft(const State* s) {
     return ButtonRect(s, first).left;
 }
 
+// Everything between the icon and the buttons.
+RECT TitleRect(const State* s) {
+    return {
+        IconLeft(s) + GetSystemMetricsForDpi(SM_CXSMICON, s->dpi) + Scale10(s, 20),
+        0,
+        ButtonsLeft(s),
+        s->titleBarHeight
+    };
+}
+
 /// Window Drawing
 
 void DrawMinimizeGlyph(const State* s, HDC dc, int x, int y, COLORREF colour) {
@@ -543,14 +554,23 @@ void DrawTitleBar(State* s, HDC dc) {
     wchar_t text[256] = L"";
     GetWindowTextW(s->hwnd, text, 256);
 
-    RECT textRect = {
-        x + iconSize + Scale10(s, 20),
-        contentTop,
-        ButtonsLeft(s) - Scale(s, 4),
-        contentTop + captionHeight
-    };
+    RECT textRect = TitleRect(s);
+    textRect.top = contentTop;
+    textRect.right -= Scale(s, 4);
+    textRect.bottom = contentTop + captionHeight;
 
     SelectObject(dc, s->captionFont);
+
+    if (s->titlePosition == TitlePosition::Center) {
+        RECT size = {};
+        DrawTextW(dc, text, -1, &size, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+
+        // Smaller windows that cant fit it wont use centered
+        // cause thats dumb
+        LONG centered = std::min((s->width - size.right) / 2, textRect.right - size.right);
+        textRect.left = std::max(textRect.left, centered);
+    }
+
     SetTextColor(dc, s->isWindowActive ? caption.foreground : caption.inactiveForeground);
 
     DrawTextW(
@@ -1334,6 +1354,7 @@ State* CreateState(HWND hwnd, const Options& options) {
     s->message = options.message;
     s->user = options.user;
     s->iconSource = options.icon;
+    s->titlePosition = options.titlePosition;
     s->recentButton = BUTTON_NONE;
     s->pressedButton = BUTTON_NONE;
     s->dpi = GetDpiForWindow(hwnd);
@@ -1592,6 +1613,11 @@ RECT GetBodyRect(HWND hwnd) {
         s->width,
         s->titleBarHeight + BodyHeight(s)
     };
+}
+
+RECT GetTitleRect(HWND hwnd) {
+    State* s = GetState(hwnd);
+    return s ? TitleRect(s) : RECT{};
 }
 
 RECT GetButtonsRect(HWND hwnd) {

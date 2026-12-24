@@ -29,8 +29,14 @@ using MessageCallback = bool (*)(
     void* user
 );
 
+enum class TitlePosition {
+    Left,
+    Center
+};
+
 struct Options {
     const wchar_t* title = L"";
+    TitlePosition titlePosition = TitlePosition::Left;
     HICON icon = nullptr;
 
     int x = 200;
@@ -62,6 +68,9 @@ void Redraw(HWND hwnd);
 
 // Get the rectangle of the body (canvas) area in window coordinates.
 RECT GetBodyRect(HWND hwnd);
+
+// Get the rectangle of the space for the title in window coordinates
+RECT GetTitleRect(HWND hwnd);
 
 // Get the rectangle of all the titlebar buttons in window coordinates.
 RECT GetButtonsRect(HWND hwnd);
