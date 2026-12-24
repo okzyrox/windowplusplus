@@ -117,6 +117,7 @@ RECT GetButtonsRect(HWND hwnd);
 int Scale(HWND hwnd, int value);
 
 /// Window Pieces:
+constexpr int MAX_CORNERS = 12;
 
 // A command to move or resize an area of the window.
 struct Piece {
@@ -125,6 +126,11 @@ struct Piece {
     SIZE size = {}; // Stretches the area to this size.
 
     bool attached = false; // (pieceWindows only) If to share a window with the piece before it
+
+    // Optional: A convex shape that only shows what is between these corners.
+    // Useful for more dynamic shape cuts or direct paths
+    POINT corners[MAX_CORNERS] = {};
+    int cornerCount = 0;
 };
 
 // Shows only the given pieces of the window. Can be reset with count = 0.

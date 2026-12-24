@@ -102,6 +102,7 @@ struct CanvasBuffer {
 struct PieceWindow {
     HWND hwnd;
     RECT source; // Of its first piece so that it can be kept in the same window
+    POINT corners[MAX_CORNERS];
     RECT area; // Relative to the whole window
 };
 
@@ -960,6 +961,109 @@ bool IsStretched(const Piece& piece) {
     return Width(r) != Width(piece.source) || Height(r) != Height(piece.source);
 }
 
+/// Piece Shapes
+
+struct ShapeEdge { // How far inner a point is
+    double x;
+    double y;
+    double offset;
+};
+
+struct Shape {
+    ShapeEdge edges[MAX_CORNERS];
+    int count; // 0 if its just a rectangle
+};
+
+struct ShapeRow {
+    LONG left;
+    LONG right;
+    // Edges
+    LONG solidLeft;
+    LONG solidRight;
+};
+
+Shape GetShape(const Piece& piece) { // Handles for corner based shapes for more dynamic shapes support
+    Shape shape = {};
+    int count = std::min(piece.cornerCount, MAX_CORNERS);
+    if (count < 3) {
+        return shape;
+    }
+
+    double x[MAX_CORNERS];
+    double y[MAX_CORNERS];
+    double area = 0;
+    RECT to = MovedRect(piece);
+    double scaleX = double(Width(to)) / std::max(1, Width(piece.source));
+    double scaleY = double(Height(to)) / std::max(1, Height(piece.source));
+
+    for (int i = 0; i < count; ++i) {
+        x[i] = to.left + (piece.corners[i].x - piece.source.left) * scaleX;
+        y[i] = to.top + (piece.corners[i].y - piece.source.top) * scaleY;
+    }
+    for (int i = 0; i < count; ++i) {
+        int next = (i + 1) % count;
+        area += x[i] * y[next] - x[next] * y[i];
+    }
+
+    double side = area < 0 ? -1 : 1; // Corner Dir
+    for (int i = 0; i < count; ++i) {
+        int next = (i + 1) % count;
+        double dx = x[next] - x[i];
+        double dy = y[next] - y[i];
+        double length = std::sqrt(dx * dx + dy * dy);
+
+        if (length > 0) {
+            ShapeEdge& edge = shape.edges[shape.count++];
+            edge.x = -dy * side / length;
+            edge.y = dx * side / length;
+            edge.offset = -(edge.x * x[i] + edge.y * y[i]);
+        }
+    }
+
+    return shape;
+}
+
+double GetCoverage(const Shape& shape, LONG x, LONG y) {
+    double coverage = 1;
+    for (int i = 0; i < shape.count; ++i) {
+        const ShapeEdge& edge = shape.edges[i];
+        // Fading so we dont get a line between the two
+        // for sum smooth borders 
+        coverage = std::min(coverage, edge.x * (x + 0.5) + edge.y * (y + 0.5) + edge.offset + 1);
+    }
+
+    return coverage;
+}
+
+ShapeRow GetShapeRow(const Shape& shape, LONG y, LONG left, LONG right) {
+    ShapeRow row = { left, right, left, right };
+    auto limit = [&](double x) {
+        return LONG(std::max(double(left), std::min(x, double(right))));
+    };
+
+    for (int i = 0; i < shape.count; ++i) {
+        const ShapeEdge& edge = shape.edges[i];
+        double start = edge.x * 0.5 + edge.y * (y + 0.5) + edge.offset;
+
+        if (std::fabs(edge.x) < 1e-9) {
+            if (start <= -1) {
+                row.right = row.left;
+            }
+            if (start < 0) {
+                row.solidRight = row.solidLeft;
+            }
+        } else if (edge.x > 0) {
+            row.left = std::max(row.left, limit(std::floor((-1 - start) / edge.x) + 1));
+            row.solidLeft = std::max(row.solidLeft, limit(std::ceil(-start / edge.x)));
+        } else {
+            row.right = std::min(row.right, limit(std::ceil((-1 - start) / edge.x)));
+            row.solidRight = std::min(row.solidRight, limit(std::floor(-start / edge.x) + 1));
+        }
+    }
+
+    return row;
+}
+
 RECT PieceView(const State* s) {
     if (!HasPieces(s)) {
         return WholeRect(s);
@@ -990,6 +1094,15 @@ uint32_t MixPixels(uint32_t a, uint32_t b, uint32_t mix) {
     return low | high;
 }
 
+uint32_t SoftenPixel(uint32_t pixel, const Shape& shape, const ShapeRow& row, LONG x, LONG y) {
+    if (x >= row.solidLeft && x < row.solidRight) {
+        return pixel;
+    }
+
+    double coverage = std::max(0.0, std::min(GetCoverage(shape, x, y), 1.0));
+    return MixPixels(0, pixel, uint32_t(coverage * 256));
+}
+
 void DrawStretchedPiece(State* s, const Piece& piece, const RECT& view) {
     RECT whole = WholeRect(s);
     RECT to = MovedRect(piece);
@@ -998,6 +1111,7 @@ void DrawStretchedPiece(State* s, const Piece& piece, const RECT& view) {
         return;
     }
 
+    Shape shape = GetShape(piece);
     int64_t stepX = (int64_t(Width(piece.source)) << 16) / Width(to);
     int64_t stepY = (int64_t(Height(piece.source)) << 16) / Height(to);
     auto clamp = [](int64_t position, LONG low, LONG high) {
@@ -1014,13 +1128,18 @@ void DrawStretchedPiece(State* s, const Piece& piece, const RECT& view) {
 
         uint32_t* out = s->output.pixels + (y - view.top) * s->output.width - view.left;
         uint32_t mixedY = uint32_t(v >> 8 & 255);
+        ShapeRow visible = GetShapeRow(shape, y, r.left, r.right);
         LONG last = -1;
         uint32_t left = 0;
         uint32_t right = 0;
         // todo: maybe an option for not scaling the titlebar / buttons?
         // or no blend idk
         int64_t u = (int64_t(piece.source.left) << 16) + ((2 * int64_t(r.left - to.left) + 1) * stepX - 65536) / 2;
-        for (LONG x = r.left; x < r.right; ++x, u += stepX) {
+        for (LONG x = r.left; x < visible.right; ++x, u += stepX) {
+            if (x < visible.left) {
+                continue;
+            }
+
             LONG column = LONG(u >> 16);
             uint32_t mixX = uint32_t(u) >> 8 & 255;
 
@@ -1039,7 +1158,7 @@ void DrawStretchedPiece(State* s, const Piece& piece, const RECT& view) {
                 last = column;
             }
 
-            out[x] = BlendPixel(out[x], MixPixels(left, right, mixX));
+            out[x] = BlendPixel(out[x], SoftenPixel(MixPixels(left, right, mixX), shape, visible, x, y));
         }
     }
 }
@@ -1056,6 +1175,7 @@ bool DrawPieces(State* s, const Piece* pieces, int count, const RECT& view) {
         }
 
         POINT offset = pieces[i].offset;
+        Shape shape = GetShape(pieces[i]);
 
         RECT r = {
             std::max({ pieces[i].source.left, 0L, view.left - offset.x }),
@@ -1069,10 +1189,12 @@ bool DrawPieces(State* s, const Piece* pieces, int count, const RECT& view) {
             const uint32_t* from = s->pixels + y * s->width;
             uint32_t* to = s->output.pixels + (y + offset.y - view.top) * s->output.width;
             int shift = offset.x - view.left;
+            ShapeRow visible = GetShapeRow(shape, y + offset.y, r.left + offset.x, r.right + offset.x);
 
-            for (LONG x = r.left; x < r.right; ++x) {
+            for (LONG x = visible.left - offset.x; x < visible.right - offset.x; ++x) {
                 // Output buffer is always blendable so doing this for the pieces works suprisingly well
-                to[x + shift] = BlendPixel(to[x + shift], from[x]);
+                uint32_t pixel = SoftenPixel(from[x], shape, visible, x + offset.x, y + offset.y);
+                to[x + shift] = BlendPixel(to[x + shift], pixel);
             }
         }
     }
@@ -1102,7 +1224,10 @@ POINT UnmovePoint(const State* s, POINT p) {
         }
 
         LONG distance = std::max({ r.left - p.x, p.x - r.right + 1, 0L }) + std::max({ r.top - p.y, p.y - r.bottom + 1, 0L });
-
+        double coverage = GetCoverage(GetShape(s->pieces[i]), p.x, p.y);
+        if (coverage <= 0) {
+            distance = std::max(distance, LONG(1 - coverage));
+        }
 
         // REALLY SLOW!!
         // like raycast level slow cause it effectively has to go through all pieces for a good match
@@ -1180,7 +1305,7 @@ bool IsPlainArea(const State* s, const Piece* pieces, int count, const RECT& are
         size += int64_t(Width(r)) * Height(r);
 
         bool inside = r.left >= 0 && r.top >= 0 && r.right <= s->width && r.bottom <= s->height;
-        if (!inside || IsStretched(pieces[i]) || pieces[i].offset.x != pieces[0].offset.x || pieces[i].offset.y != pieces[0].offset.y) {
+        if (!inside || GetShape(pieces[i]).count > 0 || IsStretched(pieces[i]) || pieces[i].offset.x != pieces[0].offset.x || pieces[i].offset.y != pieces[0].offset.y) {
             return false;
         }
         
@@ -1248,10 +1373,16 @@ bool CreatePieceWindows(State* s, int count) {
             return false;
         }
 
-        s->pieceWindows[s->pieceWindowCount++] = { hwnd, {}, {} };
+        s->pieceWindows[s->pieceWindowCount++] = { hwnd, {}, {}, {} };
     }
 
     return true;
+}
+
+bool IsSameArea(const PieceWindow& a, const PieceWindow& b) {
+    return EqualRect(&a.source, &b.source) && std::equal(a.corners, a.corners + MAX_CORNERS, b.corners, [](POINT p, POINT q) {
+        return p.x == q.x && p.y == q.y;
+    });
 }
 
 void MatchPieceWindows(const State* s, PieceWindow* next, int groups) {
@@ -1261,7 +1392,7 @@ void MatchPieceWindows(const State* s, PieceWindow* next, int groups) {
         // so content mostly looks right when new windows are created for splitting
         for (int i = 0; i < total && !to->hwnd; ++i) {
             PieceWindow& from = s->pieceWindows[i];
-            if (from.hwnd && (!matchSource || EqualRect(&from.source, &to->source))) {
+            if (from.hwnd && (!matchSource || IsSameArea(from, *to))) {
                 to->hwnd = from.hwnd;
                 from.hwnd = nullptr;
             }
@@ -1308,6 +1439,7 @@ bool PresentPieceWindows(State* s, HDC dc, const RECT& window) {
     }
     for (int i = 0, first = 0; i < groups; ++i, first += CountAttached(s, first)) {
         next[i].source = s->pieces[first].source;
+        std::copy_n(s->pieces[first].corners, MAX_CORNERS, next[i].corners);
     }
     MatchPieceWindows(s, next, groups);
 
