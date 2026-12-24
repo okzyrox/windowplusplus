@@ -63,6 +63,20 @@ RECT GetBodyRect(HWND hwnd);
 // Converts DPI pixels to physical pixel values.
 int Scale(HWND hwnd, int value);
 
+/// Window Pieces:
+
+// A command to move an area of the window.
+struct Piece {
+    RECT source;
+    POINT offset;
+};
+
+// Shows only the given pieces of the window. Can be reset with count = 0.
+void SetPieces(HWND hwnd, const Piece* pieces, int count);
+
+// Converts a screen position to relative window coordinates.
+POINT GetWindowPoint(HWND hwnd, POINT screen);
+
 struct Image {
     uint32_t* pixels = nullptr; // Same as Canvas.
     int width = 0;

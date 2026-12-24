@@ -85,6 +85,13 @@ struct FramePalette {
     uint32_t inner;
 };
 
+struct CanvasBuffer {
+    HBITMAP bitmap;
+    uint32_t* pixels; 
+    int width; // Might be larger than the canvas contents sometimes..
+    int height;
+};
+
 struct State {
     HWND hwnd;
     PaintCallback paint;
@@ -97,6 +104,19 @@ struct State {
     int width;
     int height;
     bool isRendering;
+
+    // Pieces
+    Piece* pieces;
+    int pieceCount;
+    RECT view; // The actual window, relative to the top left of the whole one
+    SIZE normalSize; // Before being maximized
+    RECT normalView;
+    CanvasBuffer output;
+    bool isPresenting;
+    bool isDragging;
+    bool isMaximized; // Unlike IsZoomed, this only changes once windows is finished with it
+    bool isMinimized;
+    bool isRescaling;
 
     UINT dpi;
     int titleBarHeight;
@@ -537,16 +557,7 @@ void DrawTitleBarFrame(State* s) {
     }
 }
 
-void CreateBuffer(State* s, int w, int h) {
-    if (s->bitmap) {
-        DeleteObject(s->bitmap);
-    }
-
-    s->bitmap = nullptr;
-    s->pixels = nullptr;
-    s->width = w;
-    s->height = h;
-
+HBITMAP CreatePixels(int w, int h, uint32_t** pixels) {
     BITMAPINFO info = {};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     info.bmiHeader.biWidth = w;
@@ -556,10 +567,53 @@ void CreateBuffer(State* s, int w, int h) {
     info.bmiHeader.biCompression = BI_RGB;
 
     void* bits = nullptr;
-    s->bitmap = CreateDIBSection(
+    HBITMAP bitmap = CreateDIBSection(
         nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0
     );
-    s->pixels = static_cast<uint32_t*>(bits);
+    *pixels = static_cast<uint32_t*>(bits);
+
+    return bitmap;
+}
+
+void CreateBuffer(State* s, int w, int h) {
+    if (s->bitmap) {
+        DeleteObject(s->bitmap);
+    }
+
+    s->width = w;
+    s->height = h;
+    s->bitmap = CreatePixels(w, h, &s->pixels);
+}
+
+void FreeCanvasBuffer(CanvasBuffer* buffer) {
+    if (buffer->bitmap) {
+        DeleteObject(buffer->bitmap);
+    }
+
+    *buffer = {};
+}
+
+bool PrepareCanvasBuffer(CanvasBuffer* buffer, int w, int h) {
+    if (w > buffer->width || h > buffer->height) {
+        int width = (std::max(w, buffer->width) + 255) & ~255;
+        int height = (std::max(h, buffer->height) + 255) & ~255;
+
+        FreeCanvasBuffer(buffer);
+        buffer->bitmap = CreatePixels(width, height, &buffer->pixels);
+
+        if (!buffer->bitmap) {
+            return false;
+        }
+
+        buffer->width = width;
+        buffer->height = height;
+    }
+
+    for (int y = 0; y < h; ++y) {
+        std::fill_n(buffer->pixels + y * buffer->width, w, 0u);
+    }
+
+    return true;
 }
 
 int BodyHeight(const State* s) {
@@ -618,7 +672,175 @@ void DrawOverlay(State* s, HDC dc) {
     GdiFlush();
 }
 
+/// Pieces
+
+int Width(const RECT& r) {
+    return r.right - r.left;
+}
+
+int Height(const RECT& r) {
+    return r.bottom - r.top;
+}
+
+RECT WholeRect(const State* s) {
+    return { 0, 0, s->width, s->height };
+}
+
+bool HasPieces(const State* s) {
+    return !s->isMaximized && s->pieceCount > 0;
+}
+
+RECT PieceView(const State* s) {
+    if (!HasPieces(s)) {
+        return WholeRect(s);
+    }
+
+    RECT view = {};
+    for (int i = 0; i < s->pieceCount; ++i) {
+        RECT r = s->pieces[i].source;
+        OffsetRect(&r, s->pieces[i].offset.x, s->pieces[i].offset.y);
+        UnionRect(&view, &view, &r);
+    }
+
+    return IsRectEmpty(&view) ? WholeRect(s) : view;
+}
+
+uint32_t BlendPixel(uint32_t under, uint32_t over) {
+    uint32_t alpha = over >> 24;
+    if (alpha == 255 || under == 0) {
+        return over;
+    }
+
+    uint32_t keep = 256 - alpha - (alpha >> 7);
+    return over + (((under & 0xFF00FF) * keep >> 8) & 0xFF00FF) + ((under >> 8 & 0xFF00FF) * keep & 0xFF00FF00);
+}
+
+bool DrawPieces(State* s, const RECT& view) {
+    if (!PrepareCanvasBuffer(&s->output, Width(view), Height(view))) {
+        return false;
+    }
+
+    Piece whole = { WholeRect(s), {} };
+    const Piece* pieces = s->pieceCount > 0 ? s->pieces : &whole;
+    int count = std::max(1, s->pieceCount);
+
+    for (int i = 0; i < count; ++i) {
+        POINT offset = pieces[i].offset;
+
+        RECT r = {
+            std::max({ pieces[i].source.left, 0L, view.left - offset.x }),
+            std::max({ pieces[i].source.top, 0L, view.top - offset.y }),
+            std::min({ pieces[i].source.right, LONG(s->width), view.right - offset.x }),
+            std::min({ pieces[i].source.bottom, LONG(s->height), view.bottom - offset.y })
+        };
+        
+        // Devious
+        for (LONG y = r.top; y < r.bottom; ++y) {
+            const uint32_t* from = s->pixels + y * s->width;
+            uint32_t* to = s->output.pixels + (y + offset.y - view.top) * s->output.width;
+            int shift = offset.x - view.left;
+
+            for (LONG x = r.left; x < r.right; ++x) {
+                // Output buffer is always blendable so doing this for the pieces works suprisingly well
+                to[x + shift] = BlendPixel(to[x + shift], from[x]);
+            }
+        }
+    }
+
+    return true;
+}
+
+POINT UnmovePoint(const State* s, POINT p) {
+    p.x += s->view.left;
+    p.y += s->view.top;
+
+    if (!HasPieces(s)) {
+        return p;
+    }
+
+    POINT closest = p;
+    LONG closestDistance = 0x7FFFFFFF;
+
+    for (int i = s->pieceCount - 1; i >= 0; --i) {
+        const RECT& r = s->pieces[i].source;
+        POINT moved = { p.x - s->pieces[i].offset.x, p.y - s->pieces[i].offset.y };
+
+        LONG distance = std::max({ r.left - moved.x, moved.x - r.right + 1, 0L }) + std::max({ r.top - moved.y, moved.y - r.bottom + 1, 0L });
+
+
+        // REALLY SLOW!!
+        // like raycast level slow cause it effectively has to go through all pieces for a good match
+        // although for the time being it seems to be fine? since it only includes visible stuff.
+        if (distance == 0) {
+            bool inside = moved.x >= 0 && moved.y >= 0 && moved.x < s->width && moved.y < s->height;
+            if (inside && s->pixels && s->pixels[moved.y * s->width + moved.x] >> 24) {
+                return moved;
+            }
+        }
+
+        if (distance < closestDistance) {
+            closestDistance = distance;
+            closest = moved;
+        }
+    }
+
+    return closest; // Cloest point in the window for a piece point.
+}
+
+POINT ScreenToWindow(const State* s, POINT p) {
+    RECT window;
+    GetWindowRect(s->hwnd, &window);
+    return UnmovePoint(s, { p.x - window.left, p.y - window.top });
+}
+
 /// Window Logic
+
+void Present(State* s, HDC dc, const RECT& window) {
+    RECT view = s->view;
+    if (!s->isDragging && !s->isMaximized && !IsZoomed(s->hwnd)) {
+        view = PieceView(s);
+    }
+
+    RECT whole = WholeRect(s);
+    if (HasPieces(s) || !EqualRect(&view, &whole)) {
+        if (!DrawPieces(s, view)) {
+            return;
+        }
+
+        SelectObject(dc, s->output.bitmap);
+    }
+
+    POINT position = {
+        window.left + view.left - s->view.left,
+        window.top + view.top - s->view.top
+    };
+    POINT source = { 
+        0,
+        0
+    };
+    SIZE size = { 
+        Width(view),
+        Height(view)
+    };
+
+    BLENDFUNCTION blend = {};
+    blend.BlendOp = AC_SRC_OVER;
+    blend.SourceConstantAlpha = 255;
+    blend.AlphaFormat = AC_SRC_ALPHA;
+
+    RECT previous = s->view;
+    s->view = view;
+    s->isPresenting = true;
+
+    if (!UpdateLayeredWindow(
+        s->hwnd, nullptr, EqualRect(&view, &previous) ? nullptr : &position, &size,
+        dc, &source, 0, &blend, ULW_ALPHA
+    )) {
+        s->view = previous;
+    }
+
+    s->isPresenting = false;
+}
 
 void Render(State* s) {
     // The callback may itself want a redraw.
@@ -626,11 +848,15 @@ void Render(State* s) {
         return;
     }
 
+    if (s->isMaximized != bool(IsZoomed(s->hwnd))) {
+        return;
+    }
+
     // Mid-resize, UpdateLayeredWindow would restore the old size so we gotta account
     RECT window;
     GetWindowRect(s->hwnd, &window);
 
-    if (window.right - window.left != s->width || window.bottom - window.top != s->height) {
+    if (Width(window) != Width(s->view) || Height(window) != Height(s->view)) {
         return;
     }
 
@@ -654,19 +880,7 @@ void Render(State* s) {
         DrawTitleBarFrame(s);
     }
     DrawOverlay(s, dc);
-
-    POINT source = { 0, 0 };
-    SIZE size = { s->width, s->height };
-
-    BLENDFUNCTION blend = {};
-    blend.BlendOp = AC_SRC_OVER;
-    blend.SourceConstantAlpha = 255;
-    blend.AlphaFormat = AC_SRC_ALPHA;
-
-    UpdateLayeredWindow(
-        s->hwnd, nullptr, nullptr, &size,
-        dc, &source, 0, &blend, ULW_ALPHA
-    );
+    Present(s, dc, window);
 
     SelectObject(dc, old);
     DeleteDC(dc);
@@ -694,8 +908,7 @@ void SetHotButton(State* s, int button) {
 }
 
 LRESULT CheckHit(State* s, LPARAM lParam) {
-    POINT p = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-    ScreenToClient(s->hwnd, &p);
+    POINT p = ScreenToWindow(s, { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
 
     bool zoomed = IsZoomed(s->hwnd);
     int edge = zoomed ? 0 : Scale(s, BORDER_SIZE);
@@ -739,6 +952,11 @@ void LimitSize(State* s, MINMAXINFO* info) {
     info->ptMinTrackSize.x = Scale(s, 200);
     info->ptMinTrackSize.y = Scale(s, 80);
 
+    if (HasPieces(s)) {
+        info->ptMinTrackSize.x += Width(s->view) - s->width;
+        info->ptMinTrackSize.y += Height(s->view) - s->height;
+    }
+
     // Cut off by borderless size on task bar
     // Otherwise it can be dragged offscreen and wouldnt be restorable
     MONITORINFO monitor = {};
@@ -779,6 +997,67 @@ void ReleaseButton(State* s, int x, int y) {
     }
 }
 
+void HandleSize(State* s, WPARAM type, LPARAM* lParam) {
+    int w = LOWORD(*lParam);
+    int h = HIWORD(*lParam);
+
+    if (type == SIZE_MINIMIZED || w <= 0 || h <= 0) {
+        s->isMinimized = type == SIZE_MINIMIZED;
+        return;
+    }
+
+    bool wasMaximized = s->isMaximized;
+    s->isMaximized = type == SIZE_MAXIMIZED;
+
+    SIZE size = { 
+        w,
+        h
+    };
+    RECT view = { 
+        0,
+        0,
+        w,
+        h
+    };
+
+    if (s->isMaximized) {
+        if (!wasMaximized) {
+            s->normalSize = { s->width, s->height };
+            s->normalView = s->view;
+        }
+    } else if (HasPieces(s)) {
+        RECT last = wasMaximized ? s->normalView : s->view;
+        // Restore manually if outdated due to timer shenanigans.
+        if (wasMaximized) {
+            size = s->normalSize;
+        } else if (s->isMinimized || s->isRescaling) {
+            size = { s->width, s->height };
+        } else {
+            size.cx = std::max(1, w - Width(last) + s->width);
+            size.cy = std::max(1, h - Height(last) + s->height);
+        }
+
+        view = { 
+            last.left, 
+            last.top, 
+            last.left + w, 
+            last.top + h 
+        };
+    }
+
+    s->isMinimized = false;
+    s->view = view;
+    UpdateMetrics(s);
+
+    if (!s->pixels || size.cx != s->width || size.cy != s->height) {
+        CreateBuffer(s, size.cx, size.cy);
+    }
+
+    // General size of all pieces combined
+    // which we need to report to prevent issues with frames with windows again..
+    *lParam = MAKELPARAM(size.cx, size.cy);
+}
+
 /// Window Events
 LRESULT HandleMessage(State* s, UINT msg, WPARAM wParam, LPARAM lParam) {
     HWND hwnd = s->hwnd;
@@ -802,23 +1081,32 @@ LRESULT HandleMessage(State* s, UINT msg, WPARAM wParam, LPARAM lParam) {
             LimitSize(s, reinterpret_cast<MINMAXINFO*>(lParam));
             return 0;
 
-        case WM_SIZE: {
-            int w = LOWORD(lParam);
-            int h = HIWORD(lParam);
-
-            if (wParam != SIZE_MINIMIZED && w > 0 && h > 0) {
-                UpdateMetrics(s);
-                CreateBuffer(s, w, h);
+        case WM_SIZE:
+            if (wParam != SIZE_MINIMIZED) {
                 Render(s);
             }
 
             return 0;
-        }
+
+        case WM_ENTERSIZEMOVE:
+            s->isDragging = true;
+            break;
+
+        case WM_EXITSIZEMOVE:
+            s->isDragging = false;
+            Render(s);
+            break;
 
         case WM_DPICHANGED: {
+            UINT previous = s->dpi;
             s->dpi = HIWORD(wParam);
             LoadTitleBarResources(s);
             UpdateMetrics(s);
+
+            if (HasPieces(s)) {
+                s->isRescaling = true;
+                CreateBuffer(s, MulDiv(s->width, s->dpi, previous), MulDiv(s->height, s->dpi, previous));
+            }
 
             const RECT* r = reinterpret_cast<const RECT*>(lParam);
             SetWindowPos(
@@ -828,6 +1116,7 @@ LRESULT HandleMessage(State* s, UINT msg, WPARAM wParam, LPARAM lParam) {
                 r->bottom - r->top,
                 SWP_NOZORDER | SWP_NOACTIVATE
             );
+            s->isRescaling = false;
 
             return 0;
         }
@@ -978,6 +1267,17 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
+    if (s->isPresenting && (msg == WM_WINDOWPOSCHANGING || msg == WM_WINDOWPOSCHANGED || msg == WM_SIZE || msg == WM_MOVE)) {
+        return 0;
+    }
+
+    if (msg == WM_SIZE) {
+        HandleSize(s, wParam, &lParam);
+    } else if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST && msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL) {
+        POINT p = UnmovePoint(s, { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
+        lParam = MAKELPARAM(p.x, p.y);
+    }
+
     LRESULT result = 0;
     bool handled = s->message && s->message(hwnd, msg, wParam, lParam, &result, s->user);
 
@@ -996,6 +1296,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             DeleteObject(s->bitmap);
         }
 
+        FreeCanvasBuffer(&s->output);
+        std::free(s->pieces);
         std::free(s);
     }
 
@@ -1165,6 +1467,7 @@ HWND CreateWPPWindow(const Options& options) {
         RECT client;
         GetClientRect(hwnd, &client);
         CreateBuffer(s, client.right, client.bottom);
+        s->view = WholeRect(s);
         Render(s);
     }
 
@@ -1195,6 +1498,30 @@ RECT GetBodyRect(HWND hwnd) {
 int Scale(HWND hwnd, int value)
 {
     return MulDiv(value, GetDpiForWindow(hwnd), DPI_SCALE);
+}
+
+void SetPieces(HWND hwnd, const Piece* pieces, int count) {
+    State* s = GetState(hwnd);
+    if (!s) {
+        return;
+    }
+
+    if (count <= 0) {
+        s->pieceCount = 0;
+        return;
+    }
+
+    auto* copy = static_cast<Piece*>(std::realloc(s->pieces, count * sizeof(Piece)));
+    if (copy) {
+        std::copy_n(pieces, count, copy);
+        s->pieces = copy;
+        s->pieceCount = count;
+    }
+}
+
+POINT GetWindowPoint(HWND hwnd, POINT screen) {
+    State* s = GetState(hwnd);
+    return s ? ScreenToWindow(s, screen) : screen;
 }
 
 void MakeOpaque(const Canvas& canvas) {
