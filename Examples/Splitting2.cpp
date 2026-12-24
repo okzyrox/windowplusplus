@@ -134,6 +134,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int nCmdShow) {
     options.topmost = true;
     options.paint = PaintBody;
     options.message = OnMessage;
+    options.maximizeButton = false;
     options.user = &data;
 
     wpp::ez::SplitOptions split;

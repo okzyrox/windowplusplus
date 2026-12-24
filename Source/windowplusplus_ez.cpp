@@ -18,7 +18,6 @@ namespace { // Begin Global Namespace
 const wchar_t* VIEW_PROP = L"WPPSplitView";
 
 /// Scaled by DPI
-constexpr int BUTTONS_WIDTH = 142; // Est: All of the title bar buttons
 constexpr int BLANK_WIDTH = 4; // Always empty, between the title and the buttons
 
 struct Part {
@@ -123,7 +122,7 @@ void AddPiece(PieceList* list, RECT source, POINT offset) {
 
 RECT TitleRect(const SplitView* v, int column) {
     RECT rect = PartRect(v, column, 0);
-    LONG buttons = std::max(0L, GetBodyRect(v->hwnd).right - Scale(v->hwnd, BUTTONS_WIDTH));
+    LONG buttons = std::max(0L, GetButtonsRect(v->hwnd).left);
 
     rect.bottom = rect.top;
     rect.top = 0;
@@ -143,7 +142,7 @@ void AddWholeTitleBar(const SplitView* v, PieceList* list) {
     left.top = 0;
 
     RECT right = left;
-    left.right = std::max(1L, left.right - Scale(v->hwnd, BUTTONS_WIDTH));
+    left.right = std::max(1L, GetButtonsRect(v->hwnd).left);
     right.left = left.right;
 
     RECT blank = left;

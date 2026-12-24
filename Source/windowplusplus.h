@@ -40,6 +40,9 @@ struct Options {
     int height = 400;
     bool topmost = false;
 
+    bool minimizeButton = true; // Hidden
+    bool maximizeButton = true; // Hidden & disabled
+
     PaintCallback paint = nullptr; // Runs before Titlebar for the canvas body.
     PaintCallback overlay = nullptr; // Runs after both Painting & internal Titlebar drawing
     MessageCallback message = nullptr;
@@ -59,6 +62,9 @@ void Redraw(HWND hwnd);
 
 // Get the rectangle of the body (canvas) area in window coordinates.
 RECT GetBodyRect(HWND hwnd);
+
+// Get the rectangle of all the titlebar buttons in window coordinates.
+RECT GetButtonsRect(HWND hwnd);
 
 // Converts DPI pixels to physical pixel values.
 int Scale(HWND hwnd, int value);

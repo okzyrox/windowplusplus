@@ -355,6 +355,28 @@ int IconLeft(const State* s) {
     return FrameThickness(s) + GetSystemMetricsForDpi(SM_CXSIZEFRAME, s->dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, s->dpi);
 }
 
+bool HasButton(const State* s, int button) {
+    LONG_PTR style = GetWindowLongPtrW(s->hwnd, GWL_STYLE);
+
+    switch (button) {
+        case BUTTON_MINIMIZE:
+            return style & WS_MINIMIZEBOX;
+        case BUTTON_MAXIMIZE:
+            return style & WS_MAXIMIZEBOX;
+        default:
+            return true;
+    }
+}
+
+int ButtonSlot(const State* s, int button) {
+    int slot = button;
+    for (int i = button + 1; i < BUTTON_COUNT; ++i) {
+        slot += !HasButton(s, i); // Fill
+    }
+
+    return slot;
+}
+
 RECT ButtonRect(const State* s, int button) {
     // todo: make more dynamic from resolution maybe??
     static const int left[BUTTON_COUNT] = { 1404, 936, 472 };
@@ -362,11 +384,12 @@ RECT ButtonRect(const State* s, int button) {
 
     bool zoomed = IsZoomed(s->hwnd);
     int frame = FrameThickness(s);
+    int slot = ButtonSlot(s, button);
 
     return {
-        s->width - Scale10(s, left[button]),
+        s->width - Scale10(s, left[slot]),
         zoomed ? 0 : std::max(1, frame / 2),
-        s->width - Scale10(s, right[button]),
+        s->width - Scale10(s, right[slot]),
         s->titleBarHeight - (zoomed ? frame : frame / 2)
     };
 }
@@ -377,12 +400,22 @@ int ButtonAt(const State* s, int x, int y) {
     }
 
     for (int i = BUTTON_COUNT - 1; i >= 0; --i) {
-        if (x >= ButtonRect(s, i).left) {
+        if (HasButton(s, i) && x >= ButtonRect(s, i).left) {
             return i;
         }
     }
 
     return BUTTON_NONE;
+}
+
+// Where the leftmost button starts.
+int ButtonsLeft(const State* s) {
+    int first = BUTTON_MINIMIZE;
+    while (!HasButton(s, first)) {
+        ++first;
+    }
+
+    return ButtonRect(s, first).left;
 }
 
 /// Window Drawing
@@ -460,7 +493,7 @@ void DrawCaptionButton(State* s, HDC dc, int button, const CaptionPalette& capti
     }
 
     COLORREF colour = Blend(palette.restGlyph, palette.mainGlyph, strength);
-    int x = s->width - Scale10(s, glyphLeft[button]);
+    int x = s->width - Scale10(s, glyphLeft[ButtonSlot(s, button)]);
     int y = rect.top + (rect.bottom - rect.top - GlyphSize(s)) / 2;
 
     if (button == BUTTON_MINIMIZE) {
@@ -513,7 +546,7 @@ void DrawTitleBar(State* s, HDC dc) {
     RECT textRect = {
         x + iconSize + Scale10(s, 20),
         contentTop,
-        ButtonRect(s, BUTTON_MINIMIZE).left - Scale(s, 4),
+        ButtonsLeft(s) - Scale(s, 4),
         contentTop + captionHeight
     };
 
@@ -534,7 +567,9 @@ void DrawTitleBar(State* s, HDC dc) {
 
     // Buttons!!
     for (int i = 0; i < BUTTON_COUNT; ++i) {
-        DrawCaptionButton(s, dc, i, caption);
+        if (HasButton(s, i)) {
+            DrawCaptionButton(s, dc, i, caption);
+        }
     }
 
     SelectObject(dc, oldFont);
@@ -1501,8 +1536,8 @@ HWND CreateWPPWindow(const Options& options) {
         WS_CAPTION | // Needed for animations
         WS_SYSMENU |
         WS_THICKFRAME |
-        WS_MINIMIZEBOX |
-        WS_MAXIMIZEBOX,
+        (options.minimizeButton ? WS_MINIMIZEBOX : 0) |
+        (options.maximizeButton ? WS_MAXIMIZEBOX : 0),
         options.x, options.y,
         options.width, options.height,
         nullptr,
@@ -1557,6 +1592,11 @@ RECT GetBodyRect(HWND hwnd) {
         s->width,
         s->titleBarHeight + BodyHeight(s)
     };
+}
+
+RECT GetButtonsRect(HWND hwnd) {
+    State* s = GetState(hwnd);
+    return s ? RECT{ ButtonsLeft(s), 0, s->width, s->titleBarHeight } : RECT{};
 }
 
 int Scale(HWND hwnd, int value)
