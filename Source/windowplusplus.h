@@ -71,6 +71,10 @@ struct Options {
     bool minimizeButton = true; // Hidden
     bool maximizeButton = true; // Hidden & disabled
 
+    // Gives each piece its own window when cut from the main window.
+    // Mainly an optimisation that allows them to run faster for larger spacings, such as across monitors
+    bool pieceWindows = false;
+
     PaintCallback paint = nullptr; // Runs before Titlebar for the canvas body.
     PaintCallback overlay = nullptr; // Runs after both Painting & internal Titlebar drawing
     MessageCallback message = nullptr;
@@ -109,6 +113,8 @@ int Scale(HWND hwnd, int value);
 struct Piece {
     RECT source;
     POINT offset;
+
+    bool attached = false; // (pieceWindows only) If to share a window with the piece before it
 };
 
 // Shows only the given pieces of the window. Can be reset with count = 0.

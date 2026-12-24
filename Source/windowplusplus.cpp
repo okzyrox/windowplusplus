@@ -28,6 +28,7 @@ namespace wpp {
 namespace {
 
 const wchar_t* CLASS_NAME = L"WPPWindow";
+const wchar_t* PIECE_CLASS_NAME = L"WPPPiece";
 
 /// Scaling
 constexpr int BORDER_SIZE = 6;
@@ -96,6 +97,12 @@ struct CanvasBuffer {
     int height;
 };
 
+struct PieceWindow {
+    HWND hwnd;
+    RECT source; // Of its first piece so that it can be kept in the same window
+    RECT area; // Relative to the whole window
+};
+
 struct State {
     HWND hwnd;
     PaintCallback paint;
@@ -125,6 +132,16 @@ struct State {
     bool isMinimized;
     bool isRescaling;
     bool isAnimating; // Opening, maximizing or restoring
+    bool isShown;
+
+    // Piece Windows
+    bool usePieceWindows;
+    bool isSeparated; // The main window is invisible, and the pieces are in their own
+    PieceWindow* pieceWindows; // Lowest to highest, followed by any hidden ones
+    int pieceWindowCount;
+    int shownPieceWindows;
+    SIZE blankSize; // Of the main window when it was made invisible
+    HWND mouseWindow; // Which one the mouse was last over
 
     UINT dpi;
     int titleBarHeight;
@@ -981,14 +998,10 @@ uint32_t BlendPixel(uint32_t under, uint32_t over) {
     return over + (((under & 0xFF00FF) * keep >> 8) & 0xFF00FF) + ((under >> 8 & 0xFF00FF) * keep & 0xFF00FF00);
 }
 
-bool DrawPieces(State* s, const RECT& view) {
+bool DrawPieces(State* s, const Piece* pieces, int count, const RECT& view) {
     if (!PrepareCanvasBuffer(&s->output, Width(view), Height(view))) {
         return false;
     }
-
-    Piece whole = { WholeRect(s), {} };
-    const Piece* pieces = s->pieceCount > 0 ? s->pieces : &whole;
-    int count = std::max(1, s->pieceCount);
 
     for (int i = 0; i < count; ++i) {
         POINT offset = pieces[i].offset;
@@ -1061,7 +1074,301 @@ POINT ScreenToWindow(const State* s, POINT p) {
 
 /// Window Logic
 
+bool PresentWindow(HWND hwnd, HDC dc, POINT source, POINT* position, SIZE size) {
+    BLENDFUNCTION blend = {};
+    blend.BlendOp = AC_SRC_OVER;
+    blend.SourceConstantAlpha = 255;
+    blend.AlphaFormat = AC_SRC_ALPHA;
+
+    return UpdateLayeredWindow(hwnd, nullptr, position, &size, dc, &source, 0, &blend, ULW_ALPHA);
+}
+
+bool PresentMain(State* s, HDC dc, const RECT& window, const RECT& view) {
+    POINT position = {
+        window.left + view.left - s->view.left,
+        window.top + view.top - s->view.top
+    };
+
+    RECT previous = s->view;
+    s->view = view;
+    s->isPresenting = true;
+
+    bool ok = PresentWindow(
+        s->hwnd, dc, {}, EqualRect(&view, &previous) ? nullptr : &position, { Width(view), Height(view) }
+    );
+    if (!ok) {
+        s->view = previous;
+    }
+
+    s->isPresenting = false;
+    return ok;
+}
+
+/// Piece Windows
+
+RECT MovedRect(const Piece& piece) {
+    RECT r = piece.source;
+    OffsetRect(&r, piece.offset.x, piece.offset.y);
+    return r;
+}
+
+// How many pieces share a window
+int CountAttached(const State* s, int first) {
+    int count = 1;
+    while (first + count < s->pieceCount && s->pieces[first + count].attached) {
+        ++count;
+    }
+
+    return count;
+}
+
+bool IsPlainArea(const State* s, const Piece* pieces, int count, const RECT& area) {
+    int64_t size = 0;
+    for (int i = 0; i < count; ++i) {
+        const RECT& r = pieces[i].source;
+        size += int64_t(Width(r)) * Height(r);
+
+        bool inside = r.left >= 0 && r.top >= 0 && r.right <= s->width && r.bottom <= s->height;
+        if (!inside || pieces[i].offset.x != pieces[0].offset.x || pieces[i].offset.y != pieces[0].offset.y) {
+            return false;
+        }
+        
+        // tiny opt for copying
+        for (int j = 0; j < i; ++j) {
+            RECT overlap;
+            if (IntersectRect(&overlap, &r, &pieces[j].source)) {
+                return false;
+            }
+        }
+    }
+
+    return size == int64_t(Width(area)) * Height(area);
+}
+
+void OrderPieceWindows(const State* s, const PieceWindow* windows, int count, HWND highest) {
+    auto isOurs = [&](HWND hwnd) {
+        return std::any_of(windows, windows + s->pieceWindowCount, [&](const PieceWindow& w) {
+            return w.hwnd == hwnd;
+        });
+    };
+
+    HWND above = GetWindow(highest, GW_HWNDPREV);
+    while (above && isOurs(above)) {
+        above = GetWindow(above, GW_HWNDPREV);
+    }
+
+    for (int i = count - 1; i >= 0; --i) {
+        SetWindowPos(
+            windows[i].hwnd, above ? above : HWND_TOP, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+        );
+        above = windows[i].hwnd;
+    }
+}
+
+LRESULT CALLBACK PieceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+bool CreatePieceWindows(State* s, int count) {
+    if (count <= s->pieceWindowCount) {
+        return true;
+    }
+
+    auto* windows = static_cast<PieceWindow*>(std::realloc(s->pieceWindows, count * sizeof(PieceWindow)));
+    if (!windows) {
+        return false;
+    }
+
+    s->pieceWindows = windows;
+
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = PieceProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = PIECE_CLASS_NAME;
+    RegisterClassW(&wc);
+
+    DWORD topmost = GetWindowLongPtrW(s->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST;
+    while (s->pieceWindowCount < count) {
+        HWND hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | topmost, // owned by core window so they are managed together
+            PIECE_CLASS_NAME, L"", WS_POPUP,
+            0, 0, 0, 0, s->hwnd, nullptr, wc.hInstance, nullptr
+        );
+        if (!hwnd) {
+            return false;
+        }
+
+        s->pieceWindows[s->pieceWindowCount++] = { hwnd, {}, {} };
+    }
+
+    return true;
+}
+
+void MatchPieceWindows(const State* s, PieceWindow* next, int groups) {
+    int total = s->pieceWindowCount;
+    auto take = [&](PieceWindow* to, bool matchSource) {
+        // Mainly for matching the before windows and after windows
+        // so content mostly looks right when new windows are created for splitting
+        for (int i = 0; i < total && !to->hwnd; ++i) {
+            PieceWindow& from = s->pieceWindows[i];
+            if (from.hwnd && (!matchSource || EqualRect(&from.source, &to->source))) {
+                to->hwnd = from.hwnd;
+                from.hwnd = nullptr;
+            }
+        }
+    };
+
+    for (int i = 0; i < groups; ++i) {
+        take(&next[i], true);
+    }
+    for (int i = 0; i < total; ++i) {
+        take(&next[i], false);
+    }
+}
+
+void HidePieceWindows(State* s, int from) {
+    for (int i = from; i < s->shownPieceWindows; ++i) {
+        ShowWindow(s->pieceWindows[i].hwnd, SW_HIDE);
+    }
+
+    s->shownPieceWindows = std::min(s->shownPieceWindows, from);
+}
+
+bool PresentPieceWindows(State* s, HDC dc, const RECT& window) {
+    int groups = 0;
+    for (int i = 0; i < s->pieceCount; i += CountAttached(s, i)) {
+        ++groups;
+    }
+
+    if (!CreatePieceWindows(s, groups)) {
+        return false;
+    }
+
+    int total = s->pieceWindowCount;
+    auto* next = static_cast<PieceWindow*>(std::calloc(total, sizeof(PieceWindow)));
+    auto* previous = static_cast<HWND*>(std::malloc(total * sizeof(HWND)));
+    if (!next || !previous) {
+        std::free(next);
+        std::free(previous);
+        return false;
+    }
+
+    for (int i = 0; i < total; ++i) {
+        previous[i] = s->pieceWindows[i].hwnd;
+    }
+    for (int i = 0, first = 0; i < groups; ++i, first += CountAttached(s, first)) {
+        next[i].source = s->pieces[first].source;
+    }
+    MatchPieceWindows(s, next, groups);
+
+    // Collect
+
+    for (int i = 0, first = 0; i < groups; ++i) {
+        const Piece* pieces = s->pieces + first;
+        int count = CountAttached(s, first);
+        first += count;
+
+        RECT area = {};
+        for (int j = 0; j < count; ++j) {
+            RECT moved = MovedRect(pieces[j]);
+            UnionRect(&area, &area, &moved);
+        }
+        if (IsRectEmpty(&area)) {
+            area = { 0, 0, 1, 1 };
+        }
+        next[i].area = area;
+
+        POINT source = { area.left - pieces[0].offset.x, area.top - pieces[0].offset.y };
+        bool isPlain = IsPlainArea(s, pieces, count, area);
+        if (!isPlain) {
+            if (!DrawPieces(s, pieces, count, area)) {
+                continue;
+            }
+
+            source = {};
+            SelectObject(dc, s->output.bitmap);
+        }
+
+        POINT position = {
+            window.left - s->view.left + area.left,
+            window.top - s->view.top + area.top
+        };
+        PresentWindow(next[i].hwnd, dc, source, &position, { Width(area), Height(area) });
+
+        if (!isPlain) {
+            GdiFlush();
+            SelectObject(dc, s->bitmap);
+        }
+    }
+
+    // Reorder 
+    bool isOrdered = groups <= s->shownPieceWindows;
+    for (int i = 0; i < groups; ++i) {
+        isOrdered = isOrdered && next[i].hwnd == previous[i];
+    }
+    if (!isOrdered) {
+        HWND highest = s->shownPieceWindows > 0 ? previous[s->shownPieceWindows - 1] : s->hwnd;
+        OrderPieceWindows(s, next, groups, highest);
+    }
+
+    for (int i = 0; i < total; ++i) {
+        bool isVisible = IsWindowVisible(next[i].hwnd);
+        if (isVisible != (i < groups)) {
+            UINT posFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | (i < groups ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+            SetWindowPos(
+                next[i].hwnd, nullptr, 0, 0, 0, 0,
+                posFlags
+            );
+        }
+    }
+
+    std::copy_n(next, total, s->pieceWindows);
+    s->shownPieceWindows = groups;
+    std::free(next);
+    std::free(previous);
+
+    RECT whole = WholeRect(s);
+    bool isBlank = s->isSeparated && s->blankSize.cx == s->width && s->blankSize.cy == s->height;
+    if (!isBlank && PrepareCanvasBuffer(&s->output, s->width, s->height)) {
+        // only if theyre all together
+        SelectObject(dc, s->output.bitmap);
+        PresentMain(s, dc, window, whole);
+        SelectObject(dc, s->bitmap);
+        s->blankSize = { s->width, s->height };
+    }
+
+    if (!s->isSeparated) {
+        s->isTrackingMouse = false;
+    }
+
+    s->isSeparated = true;
+    return true;
+}
+
+void MovePieceWindows(const State* s) {
+    if (!s->isSeparated || IsIconic(s->hwnd)) {
+        return;
+    }
+
+    RECT window;
+    GetWindowRect(s->hwnd, &window);
+
+    for (int i = 0; i < s->shownPieceWindows; ++i) {
+        const PieceWindow& piece = s->pieceWindows[i];
+        SetWindowPos(
+            piece.hwnd, nullptr,
+            window.left - s->view.left + piece.area.left,
+            window.top - s->view.top + piece.area.top,
+            0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+        );
+    }
+}
+
 void Present(State* s, HDC dc, const RECT& window) {
+    bool canSeparate = s->usePieceWindows && s->isShown && (s->isSeparated || !s->isAnimating);
+    if (canSeparate && HasPieces(s) && PresentPieceWindows(s, dc, window)) {
+        return;
+    }
+
     RECT view = s->view;
     if (!s->isDragging && !s->isMaximized && !IsZoomed(s->hwnd)) {
         view = PieceView(s);
@@ -1069,43 +1376,29 @@ void Present(State* s, HDC dc, const RECT& window) {
 
     RECT whole = WholeRect(s);
     if (HasPieces(s) || !EqualRect(&view, &whole)) {
-        if (!DrawPieces(s, view)) {
+        Piece piece = { whole, {} };
+        bool hasPieces = s->pieceCount > 0;
+
+        if (!DrawPieces(s, hasPieces ? s->pieces : &piece, hasPieces ? s->pieceCount : 1, view)) {
             return;
         }
 
         SelectObject(dc, s->output.bitmap);
     }
 
-    POINT position = {
-        window.left + view.left - s->view.left,
-        window.top + view.top - s->view.top
-    };
-    POINT source = { 
-        0,
-        0
-    };
-    SIZE size = { 
-        Width(view),
-        Height(view)
-    };
+    PresentMain(s, dc, window, view);
 
-    BLENDFUNCTION blend = {};
-    blend.BlendOp = AC_SRC_OVER;
-    blend.SourceConstantAlpha = 255;
-    blend.AlphaFormat = AC_SRC_ALPHA;
-
-    RECT previous = s->view;
-    s->view = view;
-    s->isPresenting = true;
-
-    if (!UpdateLayeredWindow(
-        s->hwnd, nullptr, EqualRect(&view, &previous) ? nullptr : &position, &size,
-        dc, &source, 0, &blend, ULW_ALPHA
-    )) {
-        s->view = previous;
+    if (s->shownPieceWindows > 0) {
+        HidePieceWindows(s, 0);
+        s->isTrackingMouse = false;
     }
 
-    s->isPresenting = false;
+    // Stays separated when maximized, so that it's the same size when restored
+    if (!s->isMaximized) {
+        s->isSeparated = false;
+    }
+
+    s->blankSize = {};
 }
 
 void Render(State* s) {
@@ -1152,6 +1445,15 @@ void Render(State* s) {
     DeleteDC(dc);
 
     s->isRendering = false;
+}
+
+// Goes back to one window, so that windows can animate it.
+void JoinPieceWindows(State* s) {
+    if (s->isSeparated && !s->isMaximized) {
+        StartAnimation(s);
+        s->isSeparated = false;
+        Render(s);
+    }
 }
 
 void SetHotButton(State* s, int button) {
@@ -1255,6 +1557,8 @@ void ReleaseButton(State* s, int x, int y) {
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
     } else {
         s->recentButton = BUTTON_NONE;
+        JoinPieceWindows(s);
+
         if (pressed == BUTTON_MINIMIZE) {
             ShowWindow(hwnd, SW_MINIMIZE);
         } else {
@@ -1361,11 +1665,23 @@ LRESULT HandleMessage(State* s, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_SHOWWINDOW:
-            if (wParam) {
+            s->isShown = wParam != FALSE;
+            if (s->isShown) {
                 StartAnimation(s);
+            } else if (s->isSeparated) {
+                Render(s);
             }
 
             break;
+
+        case WM_SYSCOMMAND: {
+            WPARAM command = wParam & 0xFFF0;
+            if (command == SC_MINIMIZE || command == SC_MAXIMIZE) {
+                JoinPieceWindows(s);
+            }
+
+            break;
+        }
 
         case WM_ENTERSIZEMOVE:
             if (s->isAnimating) {
@@ -1460,7 +1776,7 @@ LRESULT HandleMessage(State* s, UINT msg, WPARAM wParam, LPARAM lParam) {
                 TRACKMOUSEEVENT track = {};
                 track.cbSize = sizeof(track);
                 track.dwFlags = TME_LEAVE;
-                track.hwndTrack = hwnd;
+                track.hwndTrack = s->isSeparated && s->mouseWindow ? s->mouseWindow : hwnd;
                 s->isTrackingMouse = TrackMouseEvent(&track);
             }
 
@@ -1528,6 +1844,7 @@ State* CreateState(HWND hwnd, const Options& options) {
     s->overlay = options.overlay;
     s->message = options.message;
     s->user = options.user;
+    s->usePieceWindows = options.pieceWindows;
     s->iconSource = options.icon;
     s->titlePosition = options.titlePosition;
     s->palette = options.palette;
@@ -1567,6 +1884,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
+    if (msg == WM_MOVE) {
+        MovePieceWindows(s);
+    }
+
     if (msg == WM_SIZE) {
         HandleSize(s, wParam, &lParam);
     } else if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST && msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL) {
@@ -1596,10 +1917,61 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         FreeCanvasBuffer(&s->output);
         std::free(s->pieces);
         std::free(s->awaitedPieces);
+        std::free(s->pieceWindows);
         std::free(s);
     }
 
     return result;
+}
+
+LRESULT CALLBACK PieceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    // Just a general callback for all the mini windows
+    // to move it to the main one
+    // maybe adding support for individual piece procs might be useful
+    // although it would unfocus others probably and be weird
+    HWND main = GetWindow(hwnd, GW_OWNER);
+    State* s = main ? StoredState(main) : nullptr;
+    if (!s) {
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    bool isMouse = msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST;
+    bool isFrameMouse = msg >= WM_NCMOUSEMOVE && msg <= WM_NCXBUTTONDBLCLK;
+    if ((isMouse || isFrameMouse) && !IsWindowEnabled(main)) {
+        return 0;
+    }
+
+    if (isFrameMouse || msg == WM_NCHITTEST || msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
+        return SendMessageW(main, msg, wParam, lParam);
+    }
+
+    if (isMouse) {
+        if (s->mouseWindow != hwnd) {
+            s->mouseWindow = hwnd;
+            s->isTrackingMouse = false;
+        }
+
+        POINT p = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        MapWindowPoints(hwnd, main, &p, 1);
+        return SendMessageW(main, msg, wParam, MAKELPARAM(p.x, p.y));
+    }
+
+    switch (msg) {
+        case WM_SETCURSOR:
+            return SendMessageW(main, msg, reinterpret_cast<WPARAM>(main), lParam);
+
+        case WM_MOUSELEAVE:
+            return s->mouseWindow == hwnd ? SendMessageW(main, msg, wParam, lParam) : 0;
+
+        case WM_MOUSEACTIVATE:
+            if (IsWindowEnabled(main)) {
+                SetForegroundWindow(main);
+            }
+
+            return MA_NOACTIVATE;
+    }
+
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 uint32_t Fade(uint32_t pixel, uint32_t keep) {

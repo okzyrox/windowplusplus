@@ -49,6 +49,7 @@ struct SplitView {
 
     bool isCreating;
     bool isDraggingWindow;
+    bool hasPieceWindows;
 
     // Part being dragged by the mouse
     bool isDraggingPart;
@@ -119,9 +120,9 @@ struct PieceList {
     int count;
 };
 
-void AddPiece(PieceList* list, RECT source, POINT offset) {
+void AddPiece(PieceList* list, RECT source, POINT offset, bool attached = false) {
     if (source.right > source.left && source.bottom > source.top) {
-        list->pieces[list->count++] = { source, offset };
+        list->pieces[list->count++] = { source, offset, attached };
     }
 }
 
@@ -152,7 +153,7 @@ void AddWholeTitleBar(const SplitView* v, PieceList* list) {
     LONG titleOffset = v->titlePosition == TitlePosition::Center ? gaps / 2 : 0;
 
     auto addSlice = [&](LONG left, LONG right, LONG offset) {
-        AddPiece(list, { left, bar.top, right, bar.bottom }, { offset, 0 });
+        AddPiece(list, { left, bar.top, right, bar.bottom }, { offset, 0 }, list->count > 0);
     };
 
     // Blanks between the gaps of the titlebar
@@ -216,7 +217,7 @@ void UpdatePieces(const SplitView* v) {
 
             AddPiece(&list, PartRect(v, column, row), position);
             if (row == 0 && v->splitTitleBar) {
-                AddPiece(&list, TitleRect(v, column), position);
+                AddPiece(&list, TitleRect(v, column), position, true);
             }
         }
 
@@ -302,7 +303,7 @@ bool OnSplitMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT* 
             break;
 
         case WM_ENTERSIZEMOVE:
-            v->isDraggingWindow = true;
+            v->isDraggingWindow = !v->hasPieceWindows; // No clip
             break;
 
         case WM_EXITSIZEMOVE:
@@ -360,6 +361,7 @@ HWND CreateBasicSplittableWindow(const Options& options, const SplitOptions& spl
     v->user = options.user;
     v->splitTitleBar = split.splitTitleBar;
     v->titlePosition = options.titlePosition;
+    v->hasPieceWindows = options.pieceWindows;
     v->isCreating = true;
 
     int columns = std::max(1, split.columns);
