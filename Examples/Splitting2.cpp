@@ -1,5 +1,5 @@
 // Spliting Example using the easy-er API
-// Window can be further split with SPACE & SHIFT.
+// Window can be further split with SPACE & SHIFT or reset with R.
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -7,6 +7,7 @@
 
 #include "windowplusplus_ez.h"
 
+#include <windowsx.h>
 #include <algorithm>
 #include <cmath>
 
@@ -18,6 +19,8 @@ const int MAX_SPLITS = 8;
 struct SplitData {
     POINT circle;
     int splits;
+    float splitDur;
+    DWORD lastTick;
 };
 
 /// Utils
@@ -60,13 +63,21 @@ bool OnMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT*, void
 
     switch (msg) {
         case WM_CREATE:
+            data.lastTick = GetTickCount();
             SetTimer(hwnd, SPLIT_ANIM_TIMER, 16, nullptr);
             break;
 
         case WM_TIMER:
             if (wParam == SPLIT_ANIM_TIMER) {
-                float time = std::fmod(GetTickCount() * 0.001f, SPLIT_ANIM_DUR) / SPLIT_ANIM_DUR;
-                float open = 0.5f - 0.5f * std::cos(time * 6.2831853f);
+                DWORD now = GetTickCount();
+                float elapsed = (now - data.lastTick) * 0.001f;
+                data.lastTick = now;
+
+                if (!IsZoomed(hwnd) && !IsIconic(hwnd) && !wpp::IsAnimating(hwnd)) {
+                    data.splitDur = std::fmod(data.splitDur + elapsed, SPLIT_ANIM_DUR); // Extended to stop some jumpy stuff
+                }
+
+                float open = 0.5f - 0.5f * std::cos(data.splitDur / SPLIT_ANIM_DUR * 6.2831853f);
                 int gap = int(wpp::Scale(hwnd, GAP_SIZE) * open);
 
                 wpp::ez::SetSplitGap(hwnd, gap, gap);
@@ -75,8 +86,12 @@ bool OnMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT*, void
 
             break;
 
-        case WM_LBUTTONDOWN: {
-            POINT point = { LOWORD(lParam), HIWORD(lParam) };
+        case WM_LBUTTONDOWN:
+            wpp::ez::DragPart(hwnd, { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
+            break;
+
+        case WM_RBUTTONDOWN: {
+            POINT point = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             if (wpp::ez::GetContentPoint(hwnd, &point)) {
                 data.circle = point;
             }
@@ -85,6 +100,11 @@ bool OnMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT*, void
         }
 
         case WM_KEYDOWN: {
+            if (wParam == 'R') {
+                wpp::ez::ResetParts(hwnd);
+                break;
+            }
+
             bool isHeld = lParam & (1 << 30);
             if (isHeld || (wParam != VK_SPACE && wParam != VK_SHIFT)) {
                 break;
@@ -107,10 +127,10 @@ bool OnMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT*, void
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int nCmdShow) {
     wpp::EnableDPIAwareness();
-    SplitData data = { { 400, 300 }, 3 };
+    SplitData data = { { 400, 300 }, 3, 0, 0 };
 
     wpp::Options options;
-    options.title = L"Spliting 2 Example!";
+    options.title = L"Splitting 2 Example!";
     options.topmost = true;
     options.paint = PaintBody;
     options.message = OnMessage;
