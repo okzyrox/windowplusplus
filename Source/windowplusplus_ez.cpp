@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <cstring>
 
 #ifdef _MSC_VER
 #pragma comment(lib, "user32.lib")
@@ -18,181 +17,204 @@ namespace { // Begin Global Namespace
 
 const wchar_t* VIEW_PROP = L"WPPSplitView";
 
-constexpr UINT_PTR RESTORE_TIMER = 0x53504C56;
-
 /// Scaled by DPI
-constexpr int MIN_WIDTH = 200;
-constexpr int MIN_HEIGHT = 80;
 constexpr int BUTTONS_WIDTH = 142; // Est: All of the title bar buttons
+constexpr int BLANK_WIDTH = 4; // Always empty, between the title and the buttons
+
+struct Part {
+    POINT offset;
+    int order; // Z Order (highter to lower)
+};
 
 struct Grid {
     int columns;
     int rows;
     SIZE gap;
+    Part* parts;
 };
 
 struct SplitView {
     HWND hwnd;
-    PaintCallback paint;
-    PaintCallback overlay;
     MessageCallback message;
     void* user;
 
     Grid grid;
     Grid awaitedGrid;
     bool splitTitleBar;
-    SIZE closedSize; // gapless
+    int topOrder;
 
     bool isCreating;
-    bool isStretching;
-    bool isDragging;
-    bool isRestored;
-};
+    bool isDraggingWindow;
 
-struct Axis {
-    int count;
-    int gap;
-    int length; // gapless
+    // Part being dragged by the mouse
+    bool isDraggingPart;
+    int dragColumn;
+    int dragRow;
+    POINT dragCursor;
+    POINT dragStart; // Where the part once was
 };
 
 /// Layout
 
-Axis MakeAxis(int count, int gap, int length) {
-    int gaps = count - 1;
-    if (gaps > 0) {
-        gap = std::min(gap, std::max(0, length - count) / gaps);
+Part* GetPart(const Grid& grid, int column, int row) {
+    if (column < 0 || column >= grid.columns || row < 0 || row >= grid.rows) {
+        return nullptr;
     }
 
-    return { count, gap, length - gap * gaps };
+    return &grid.parts[row * grid.columns + column];
 }
 
-int PartEdge(const Axis& axis, int index) {
-    return MulDiv(axis.length, index, axis.count);
+POINT PartPosition(const Grid& grid, int column, int row) {
+    POINT offset = GetPart(grid, column, row)->offset;
+    return { offset.x + grid.gap.cx * column, offset.y + grid.gap.cy * row };
 }
 
-int PartStart(const Axis& axis, int index) {
-    return PartEdge(axis, index) + axis.gap * index;
-}
-
-int PartLength(const Axis& axis, int index) {
-    return PartEdge(axis, index + 1) - PartEdge(axis, index);
-}
-
-bool RemoveGaps(const Axis& axis, LONG* position) {
-    for (int i = 0; i < axis.count; ++i) {
-        int offset = *position - PartStart(axis, i);
-
-        if (offset >= 0 && offset < PartLength(axis, i)) {
-            *position = PartEdge(axis, i) + offset;
-            return true;
-        }
-    }
-
-    return false; // in a gap probably
-}
-
-void GetBodyAxes(const SplitView* v, Axis* x, Axis* y) {
+RECT PartRect(const SplitView* v, int column, int row) {
     RECT body = GetBodyRect(v->hwnd);
-    *x = MakeAxis(v->grid.columns, v->grid.gap.cx, body.right - body.left);
-    *y = MakeAxis(v->grid.rows, v->grid.gap.cy, body.bottom - body.top);
+    int width = body.right - body.left;
+    int height = body.bottom - body.top;
+
+    return {
+        MulDiv(width, column, v->grid.columns),
+        body.top + MulDiv(height, row, v->grid.rows),
+        MulDiv(width, column + 1, v->grid.columns),
+        body.top + MulDiv(height, row + 1, v->grid.rows)
+    };
 }
 
-SIZE MinClosedSize(const SplitView* v) {
-    int width = v->splitTitleBar ? std::max(MIN_WIDTH, BUTTONS_WIDTH * v->grid.columns) : MIN_WIDTH;
-    return { Scale(v->hwnd, width), Scale(v->hwnd, MIN_HEIGHT) };
+bool CopyGrid(Grid* to, const Grid& from) {
+    int count = from.columns * from.rows;
+    auto* parts = static_cast<Part*>(std::realloc(to->parts, count * sizeof(Part)));
+    if (!parts) {
+        return false;
+    }
+
+    std::copy_n(from.parts, count, parts);
+    *to = from;
+    to->parts = parts;
+    return true;
 }
 
-SIZE TotalGap(const SplitView* v) {
-    return { v->grid.gap.cx * (v->grid.columns - 1), v->grid.gap.cy * (v->grid.rows - 1) };
+bool ResizeGrid(Grid* grid, int columns, int rows) {
+    auto* parts = static_cast<Part*>(std::calloc(size_t(columns) * rows, sizeof(Part)));
+    if (!parts) {
+        return false;
+    }
+
+    std::free(grid->parts);
+    grid->columns = columns;
+    grid->rows = rows;
+    grid->parts = parts;
+    return true;
 }
 
-/// Drawing
+/// Pieces
 
-void CutColumnGaps(const Canvas& canvas, const Axis& x) {
-    for (int i = 1; i < x.count; ++i) {
-        int right = PartStart(x, i);
-        CutRect(canvas, { right - x.gap, 0, right, canvas.height });
+struct PieceList {
+    Piece* pieces;
+    int count;
+};
+
+void AddPiece(PieceList* list, RECT source, POINT offset) {
+    if (source.right > source.left && source.bottom > source.top) {
+        list->pieces[list->count++] = { source, offset };
     }
 }
 
-void PaintSplit(HWND hwnd, const Canvas& canvas, void* user) {
-    const SplitView* v = static_cast<SplitView*>(user);
-    Axis x = MakeAxis(v->grid.columns, v->grid.gap.cx, canvas.width);
-    Axis y = MakeAxis(v->grid.rows, v->grid.gap.cy, canvas.height);
+RECT TitleRect(const SplitView* v, int column) {
+    RECT rect = PartRect(v, column, 0);
+    LONG buttons = std::max(0L, GetBodyRect(v->hwnd).right - Scale(v->hwnd, BUTTONS_WIDTH));
 
-    Canvas content = canvas;
-    content.width = x.length;
-    content.height = y.length;
+    rect.bottom = rect.top;
+    rect.top = 0;
 
-    if (v->paint) {
-        IntersectClipRect(canvas.dc, 0, 0, content.width, content.height);
-        v->paint(hwnd, content, v->user);
-        GdiFlush();
+    if (column == v->grid.columns - 1) {
+        rect.left = std::min(rect.left, buttons);
     } else {
-        for (int row = 0; row < content.height; ++row) {
-            std::fill_n(content.pixels + row * content.stride, content.width, 0xFFFFFFFF);
-        }
+        rect.right = std::min(rect.right, buttons);
     }
 
-    for (int row = y.count - 1; row >= 0; --row) {
-        for (int line = PartEdge(y, row + 1) - 1; line >= PartEdge(y, row); --line) {
-            // Only right and down for now, going upwards is painful
-            const uint32_t* from = canvas.pixels + line * canvas.stride;
-            uint32_t* to = canvas.pixels + (line + y.gap * row) * canvas.stride;
-
-            for (int column = x.count - 1; column >= 0; --column) {
-                std::memmove(
-                    to + PartStart(x, column),
-                    from + PartEdge(x, column),
-                    PartLength(x, column) * sizeof(uint32_t)
-                );
-            }
-        }
-    }
-
-    CutColumnGaps(canvas, x);
-    for (int i = 1; i < y.count; ++i) {
-        int bottom = PartStart(y, i);
-        CutRect(canvas, { 0, bottom - y.gap, canvas.width, bottom });
-    }
+    return rect;
 }
 
-void SplitTitleBar(const SplitView* v, const Canvas& canvas) {
-    Canvas title = canvas;
-    Axis x = MakeAxis(v->grid.columns, v->grid.gap.cx, canvas.width);
+void AddWholeTitleBar(const SplitView* v, PieceList* list) {
+    RECT left = GetBodyRect(v->hwnd);
+    left.bottom = left.top;
+    left.top = 0;
 
-    title.height = std::min(int(GetBodyRect(v->hwnd).top), canvas.height);
+    RECT right = left;
+    left.right = std::max(1L, left.right - Scale(v->hwnd, BUTTONS_WIDTH));
+    right.left = left.right;
 
-    int buttons = x.length - Scale(v->hwnd, BUTTONS_WIDTH);
-    for (int line = 0; line < title.height; ++line) {
-        uint32_t* pixels = title.pixels + line * title.stride;
-        // Should nicely split the text over the gaps, not including buttons tho
-        for (int column = x.count - 1; column > 0; --column) {
-            int start = PartEdge(x, column);
-            int end = std::min(PartEdge(x, column + 1), buttons);
+    RECT blank = left;
+    blank.left = std::max(0L, blank.right - Scale(v->hwnd, BLANK_WIDTH));
 
-            if (end > start) {
-                std::memmove(
-                    pixels + PartStart(x, column),
-                    pixels + start,
-                    (end - start) * sizeof(uint32_t)
-                );
-            }
-        }
+    LONG gaps = v->grid.gap.cx * (v->grid.columns - 1);
+    LONG step = blank.right - blank.left;
+
+    AddPiece(list, left, {});
+    for (LONG x = 0; x < gaps; x += step) {
+        // Blanks between the gaps of the titlebar
+        // Looks.... cursed but i think its funny
+        AddPiece(list, blank, { std::min(x + step, gaps), 0 });
     }
-
-    CutColumnGaps(title, x);
+    AddPiece(list, right, { gaps, 0 });
 }
 
-void PaintSplitOverlay(HWND hwnd, const Canvas& canvas, void* user) {
-    const SplitView* v = static_cast<SplitView*>(user);
-    if (v->splitTitleBar) {
-        SplitTitleBar(v, canvas);
+bool IsSplit(const Grid& grid) {
+    if (grid.gap.cx * (grid.columns - 1) != 0 || grid.gap.cy * (grid.rows - 1) != 0) {
+        return true;
     }
 
-    if (v->overlay) {
-        v->overlay(hwnd, canvas, v->user);
+    return std::any_of(grid.parts, grid.parts + grid.columns * grid.rows, [](const Part& part) {
+        return part.offset.x != 0 || part.offset.y != 0;
+    });
+}
+
+void UpdatePieces(const SplitView* v) {
+    const Grid& grid = v->grid;
+    if (!IsSplit(grid)) {
+        SetPieces(v->hwnd, nullptr, 0);
+        return;
     }
+
+    int count = grid.columns * grid.rows;
+    int fillers = grid.gap.cx * (grid.columns - 1) + 3;
+    auto* pieces = static_cast<Piece*>(std::malloc((count + grid.columns + fillers) * sizeof(Piece)));
+    auto* order = static_cast<int*>(std::malloc(count * sizeof(int)));
+    PieceList list = { pieces, 0 };
+
+    if (pieces && order) {
+        for (int i = 0; i < count; ++i) {
+            order[i] = i;
+        }
+
+        std::sort(order, order + count, [&](int a, int b) {
+            int orderA = grid.parts[a].order;
+            int orderB = grid.parts[b].order;
+            return orderA != orderB ? orderA < orderB : a < b;
+        });
+
+        if (!v->splitTitleBar) {
+            AddWholeTitleBar(v, &list);
+        }
+
+        for (int i = 0; i < count; ++i) {
+            int column = order[i] % grid.columns;
+            int row = order[i] / grid.columns;
+            POINT position = PartPosition(grid, column, row);
+
+            AddPiece(&list, PartRect(v, column, row), position);
+            if (row == 0 && v->splitTitleBar) {
+                AddPiece(&list, TitleRect(v, column), position);
+            }
+        }
+
+        SetPieces(v->hwnd, pieces, list.count);
+    }
+
+    std::free(order);
+    std::free(pieces);
 }
 
 /// Window Logic
@@ -201,80 +223,42 @@ SplitView* GetView(HWND hwnd) {
     return static_cast<SplitView*>(GetPropW(hwnd, VIEW_PROP));
 }
 
-SIZE GetWindowSize(HWND hwnd) {
-    RECT rect = {};
-    GetWindowRect(hwnd, &rect);
-    return { rect.right - rect.left, rect.bottom - rect.top };
-}
+void FollowCursor(SplitView* v) { // Utility for dragging.
+    Part* part = GetPart(v->awaitedGrid, v->dragColumn, v->dragRow);
+    if (!v->isDraggingPart || !part) {
+        return;
+    }
 
-void SetClosedSize(SplitView* v, SIZE window) {
-    SIZE gaps = TotalGap(v);
-    SIZE min = MinClosedSize(v);
-    v->closedSize.cx = std::max(window.cx - gaps.cx, min.cx);
-    v->closedSize.cy = std::max(window.cy - gaps.cy, min.cy);
-}
+    POINT cursor;
+    GetCursorPos(&cursor);
 
-bool CanResize(const SplitView* v) {
-    return !v->isCreating && !v->isDragging && v->isRestored && !IsZoomed(v->hwnd) && !IsIconic(v->hwnd);
+    part->offset = {
+        v->dragStart.x + cursor.x - v->dragCursor.x - v->awaitedGrid.gap.cx * v->dragColumn,
+        v->dragStart.y + cursor.y - v->dragCursor.y - v->awaitedGrid.gap.cy * v->dragRow
+    };
 }
 
 void ApplyGrid(SplitView* v) {
-    HWND hwnd = v->hwnd;
-    SIZE before = GetWindowSize(hwnd);
+    FollowCursor(v);
 
-    if (CanResize(v)) {
-        v->grid = v->awaitedGrid;
-        SIZE gaps = TotalGap(v);
-        SIZE min = MinClosedSize(v);
-        v->closedSize.cx = std::max(v->closedSize.cx, min.cx);
-        v->closedSize.cy = std::max(v->closedSize.cy, min.cy);
-
-        v->isStretching = true;
-        SetWindowPos(
-            hwnd, nullptr, 0, 0,
-            v->closedSize.cx + gaps.cx,
-            v->closedSize.cy + gaps.cy,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
-        );
-        v->isStretching = false;
+    if (!v->isCreating && !v->isDraggingWindow && CopyGrid(&v->grid, v->awaitedGrid)) { // cheaty opt
+        UpdatePieces(v);
     }
 
-    SIZE after = GetWindowSize(hwnd);
-    if (before.cx == after.cx && before.cy == after.cy) {
-        Redraw(hwnd);
+    Redraw(v->hwnd);
+}
+
+void StopDraggingPart(SplitView* v) {
+    if (v->isDraggingPart) {
+        v->isDraggingPart = false;
+        ReleaseCapture();
     }
 }
 
-void LimitDrag(const SplitView* v, WPARAM edge, RECT* rect) {
-    SIZE min = MinClosedSize(v);
-    SIZE gaps = TotalGap(v);
-    LONG width = std::max(rect->right - rect->left, min.cx + gaps.cx);
-    LONG height = std::max(rect->bottom - rect->top, min.cy + gaps.cy);
-
-    if (edge == WMSZ_LEFT || edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT) {
-        rect->left = rect->right - width;
-    } else {
-        rect->right = rect->left + width;
-    }
-
-    if (edge == WMSZ_TOP || edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT) {
-        rect->top = rect->bottom - height;
-    } else {
-        rect->bottom = rect->top + height;
-    }
-}
-
-void TrackSize(SplitView* v, WPARAM type, LPARAM size) {
-    if (type != SIZE_RESTORED) {
-        v->isRestored = false;
-        KillTimer(v->hwnd, RESTORE_TIMER);
-    } else if (!v->isRestored) {
-        // Wait for timers to finish any possible animations then apply the grid size
-        // otherwise the window slowly becomes offset in size...
-        SetTimer(v->hwnd, RESTORE_TIMER, 10, nullptr);
-    } else if (!v->isStretching) {
-        SetClosedSize(v, { LOWORD(size), HIWORD(size) });
-    }
+void FreeView(SplitView* v) {
+    std::free(v->grid.parts);
+    std::free(v->awaitedGrid.parts);
+    std::free(v);
 }
 
 bool OnSplitMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT* result, void* user) {
@@ -289,37 +273,46 @@ bool OnSplitMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT* 
             break;
 
         case WM_SIZE:
-            TrackSize(v, wParam, lParam);
-            break;
+            if (wParam != SIZE_MINIMIZED) {
+                UpdatePieces(v);
+            }
 
-        case WM_SIZING:
-            LimitDrag(v, wParam, reinterpret_cast<RECT*>(lParam));
             break;
 
         case WM_ENTERSIZEMOVE:
-            v->isDragging = true;
+            v->isDraggingWindow = true;
             break;
 
         case WM_EXITSIZEMOVE:
-            v->isDragging = false;
-            ApplyGrid(v);
-            break;
-
-        case WM_TIMER:
-            if (wParam == RESTORE_TIMER) {
-                KillTimer(hwnd, RESTORE_TIMER);
-                v->isRestored = true;
-                ApplyGrid(v);
-                return true;
+            v->isDraggingWindow = false;
+            if (CopyGrid(&v->grid, v->awaitedGrid)) {
+                UpdatePieces(v);
             }
 
+            break;
+
+        case WM_MOUSEMOVE:
+            if (v->isDraggingPart) {
+                ApplyGrid(v);
+            }
+
+            break;
+
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONUP:
+            StopDraggingPart(v);
+            break;
+
+        case WM_CAPTURECHANGED:
+            v->isDraggingPart = false;
             break;
 
         case WM_NCDESTROY:
             RemovePropW(hwnd, VIEW_PROP);
 
             if (!v->isCreating) {
-                std::free(v);
+                FreeView(v);
             }
 
             break;
@@ -339,30 +332,29 @@ HWND CreateBasicSplittableWindow(const Options& options, const SplitOptions& spl
         return nullptr;
     }
 
-    v->paint = options.paint;
-    v->overlay = options.overlay;
     v->message = options.message;
     v->user = options.user;
-    v->grid = { std::max(1, split.columns), std::max(1, split.rows), {} };
-    v->awaitedGrid = v->grid;
     v->splitTitleBar = split.splitTitleBar;
     v->isCreating = true;
-    v->isRestored = true;
+
+    int columns = std::max(1, split.columns);
+    int rows = std::max(1, split.rows);
+    if (!ResizeGrid(&v->awaitedGrid, columns, rows) || !CopyGrid(&v->grid, v->awaitedGrid)) {
+        FreeView(v);
+        return nullptr;
+    }
 
     Options wrapped = options;
-    wrapped.paint = PaintSplit;
-    wrapped.overlay = PaintSplitOverlay;
     wrapped.message = OnSplitMessage;
     wrapped.user = v;
 
     HWND hwnd = CreateWPPWindow(wrapped);
     if (!hwnd) {
-        std::free(v);
+        FreeView(v);
         return nullptr;
     }
 
     v->isCreating = false;
-    SetClosedSize(v, GetWindowSize(hwnd));
     ApplyGrid(v);
 
     return hwnd;
@@ -374,9 +366,14 @@ void SetSplitGrid(HWND hwnd, int columns, int rows) {
         return;
     }
 
-    v->awaitedGrid.columns = std::max(1, columns);
-    v->awaitedGrid.rows = std::max(1, rows);
-    ApplyGrid(v);
+    columns = std::max(1, columns);
+    rows = std::max(1, rows);
+
+    if (columns != v->awaitedGrid.columns || rows != v->awaitedGrid.rows) {
+        StopDraggingPart(v);
+        ResizeGrid(&v->awaitedGrid, columns, rows);
+        ApplyGrid(v);
+    }
 }
 
 void SetSplitGap(HWND hwnd, int x, int y) {
@@ -387,38 +384,83 @@ void SetSplitGap(HWND hwnd, int x, int y) {
 }
 
 /// EZ: Parts
-RECT GetPartRect(HWND hwnd, int column, int row) {
-    const SplitView* v = GetView(hwnd);
-    if (!v || column < 0 || column >= v->grid.columns || row < 0 || row >= v->grid.rows) {
-        return {};
+void MovePart(HWND hwnd, int column, int row, int x, int y) {
+    SplitView* v = GetView(hwnd);
+    Part* part = v ? GetPart(v->awaitedGrid, column, row) : nullptr;
+
+    if (part) {
+        part->offset = { x, y };
+        ApplyGrid(v);
     }
-
-    Axis x;
-    Axis y;
-    GetBodyAxes(v, &x, &y);
-
-    int left = PartStart(x, column);
-    int top = GetBodyRect(hwnd).top + PartStart(y, row);
-
-    return { left, top, left + PartLength(x, column), top + PartLength(y, row) };
 }
 
-bool GetContentPoint(HWND hwnd, POINT* point) {
+POINT GetPartOffset(HWND hwnd, int column, int row) {
+    SplitView* v = GetView(hwnd);
+    Part* part = v ? GetPart(v->awaitedGrid, column, row) : nullptr;
+    return part ? part->offset : POINT{};
+}
+
+void ResetParts(HWND hwnd) {
+    if (SplitView* v = GetView(hwnd)) {
+        StopDraggingPart(v);
+        std::fill_n(v->awaitedGrid.parts, v->awaitedGrid.columns * v->awaitedGrid.rows, Part{});
+        v->topOrder = 0;
+        ApplyGrid(v);
+    }
+}
+
+bool DragPart(HWND hwnd, POINT point) {
+    SplitView* v = GetView(hwnd);
+    int column = 0;
+    int row = 0;
+
+    if (!v || IsZoomed(hwnd) || !GetPartAt(hwnd, point, &column, &row)) {
+        return false;
+    }
+
+    GetPart(v->awaitedGrid, column, row)->order = ++v->topOrder;
+    v->dragColumn = column;
+    v->dragRow = row;
+    v->dragStart = PartPosition(v->awaitedGrid, column, row);
+    GetCursorPos(&v->dragCursor);
+
+    SetCapture(hwnd);
+    v->isDraggingPart = true;
+    ApplyGrid(v);
+    return true;
+}
+
+bool GetPartAt(HWND hwnd, POINT point, int* column, int* row) {
     const SplitView* v = GetView(hwnd);
     if (!v) {
         return false;
     }
 
-    Axis x;
-    Axis y;
-    GetBodyAxes(v, &x, &y);
+    for (int i = 0; i < v->grid.columns * v->grid.rows; ++i) {
+        RECT rect = PartRect(v, i % v->grid.columns, i / v->grid.columns);
 
-    POINT content = { point->x, point->y - GetBodyRect(hwnd).top };
-    if (!RemoveGaps(x, &content.x) || !RemoveGaps(y, &content.y)) {
+        if (PtInRect(&rect, point)) {
+            *column = i % v->grid.columns;
+            *row = i / v->grid.columns;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+RECT GetPartRect(HWND hwnd, int column, int row) {
+    const SplitView* v = GetView(hwnd);
+    return v && GetPart(v->grid, column, row) ? PartRect(v, column, row) : RECT{};
+}
+
+bool GetContentPoint(HWND hwnd, POINT* point) {
+    RECT body = GetBodyRect(hwnd);
+    if (!PtInRect(&body, *point)) {
         return false;
     }
 
-    *point = content;
+    point->y -= body.top;
     return true;
 }
 

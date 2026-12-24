@@ -19,6 +19,7 @@ struct SplitOptions {
 HWND CreateBasicSplittableWindow(const Options& options, const SplitOptions& split = {});
 
 // Changes how many parts there are active.
+// This will also reset any existing pieces that are split off.
 void SetSplitGrid(HWND hwnd, int columns, int rows);
 
 // Sets the gaps between columns and rows in pixels.
@@ -26,12 +27,29 @@ void SetSplitGrid(HWND hwnd, int columns, int rows);
 void SetSplitGap(HWND hwnd, int x, int y);
 
 
-/// EZ: Parts
+/// EZ: Parts (or Pieces)
+
+// Moves a part away from its place in the grid. The window will grow in any direction to fit it if necessary.
+void MovePart(HWND hwnd, int column, int row, int x, int y);
+
+// Returns how far a part has been moved from its place in the grid.
+POINT GetPartOffset(HWND hwnd, int column, int row);
+
+// Puts every part back to its place in the grid.
+void ResetParts(HWND hwnd);
+
+// Lets the mouse drag the part at a point to a different location
+// Call from a mouse button message!
+bool DragPart(HWND hwnd, POINT point);
+
+// Finds the part at a point in window coordinates.
+bool GetPartAt(HWND hwnd, POINT point, int* column, int* row);
 
 // Get the rectangle of a part in window coordinates.
+// Note: These dont include gaps or movement offsets for pieces!
 RECT GetPartRect(HWND hwnd, int column, int row);
 
-// Converts a point from window coordinates to "content" coordinates (which are relative to a part).
+// Converts a point from window coordinates to "content" coordinates (excluding the titlebar).
 bool GetContentPoint(HWND hwnd, POINT* point);
 
 }
