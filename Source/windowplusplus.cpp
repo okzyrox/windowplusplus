@@ -156,9 +156,7 @@ struct State {
 
     // Customisation
     TitlePosition titlePosition;
-    LOGFONTW titleFont;
-    int titleFontSize;
-    wchar_t* titleFontFile;
+    FontFace titleFont;
 
     // Size limits
     SIZE minSize;
@@ -427,50 +425,19 @@ wchar_t* FullPath(const wchar_t* path) {
     return full;
 }
 
-void FreeTitleFont(State* s) {
-    if (s->titleFontFile) {
-        RemoveFontResourceExW(s->titleFontFile, FR_PRIVATE, nullptr);
-        std::free(s->titleFontFile);
-    }
-
-    s->titleFontFile = nullptr;
-    s->titleFont = {};
-}
-
-void LoadTitleFont(State* s, const Font& font) {
-    s->titleFontSize = font.size;
-    if (font.file) {
-        wchar_t* path = FullPath(font.file);
-
-        if (path && FetchFontFile(path, font.name, &s->titleFont) && AddFontResourceExW(path, FR_PRIVATE, nullptr)) {
-            s->titleFontFile = path;
-        } else {
-            std::free(path);
-            s->titleFont = {};
-        }
-        // i hate lpwide strings i hate lpwide strings i hate lpwide strings
-    } else if (font.name) {
-        s->titleFont.lfWeight = FW_NORMAL;
-        lstrcpynW(s->titleFont.lfFaceName, font.name, LF_FACESIZE);
-    }
-
-    if (s->titleFont.lfFaceName[0] && !FontExists(s->titleFont)) {
-        FreeTitleFont(s);
-    }
-}
-
 HFONT CreateTitleFont(const State* s, LOGFONTW font) {
-    if (s->titleFont.lfFaceName[0]) {
-        font.lfWeight = s->titleFont.lfWeight;
-        font.lfItalic = s->titleFont.lfItalic;
+    const LOGFONTW& custom = s->titleFont.font;
+    if (custom.lfFaceName[0]) {
+        font.lfWeight = custom.lfWeight;
+        font.lfItalic = custom.lfItalic;
         font.lfCharSet = DEFAULT_CHARSET;
-        lstrcpynW(font.lfFaceName, s->titleFont.lfFaceName, LF_FACESIZE);
-    } else if (s->titleFontSize <= 0) {
+        lstrcpynW(font.lfFaceName, custom.lfFaceName, LF_FACESIZE);
+    } else if (s->titleFont.size <= 0) {
         return CreateFontIndirectW(&font);
     }
 
-    if (s->titleFontSize > 0) {
-        font.lfHeight = -Scale(s, s->titleFontSize);
+    if (s->titleFont.size > 0) {
+        font.lfHeight = -Scale(s, s->titleFont.size);
     }
 
     HFONT created = CreateFontIndirectW(&font);
@@ -1893,7 +1860,7 @@ State* CreateState(HWND hwnd, const Options& options) {
     s->dpi = GetDpiForWindow(hwnd);
 
     LoadTheme(s);
-    LoadTitleFont(s, options.titleFont);
+    LoadFontFace(options.titleFont, &s->titleFont);
     LoadTitleBarResources(s);
     UpdateMetrics(s);
 
@@ -1948,7 +1915,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_NCDESTROY && s) {
         SetWindowLongPtrW(hwnd, 0, 0);
         FreeTitleBarResources(s);
-        FreeTitleFont(s);
+        FreeFontFace(&s->titleFont);
 
         if (s->bitmap) {
             DeleteObject(s->bitmap);
@@ -2265,6 +2232,44 @@ bool IsAnimating(HWND hwnd) {
 POINT GetWindowPoint(HWND hwnd, POINT screen) {
     State* s = GetState(hwnd);
     return s ? ScreenToWindow(s, screen) : screen;
+}
+
+bool LoadFontFace(const Font& font, FontFace* face) {
+    *face = {};
+    face->size = font.size;
+
+    if (font.file) {
+        wchar_t* path = FullPath(font.file);
+
+        if (path && FetchFontFile(path, font.name, &face->font) && AddFontResourceExW(path, FR_PRIVATE, nullptr)) {
+            face->file = path;
+        } else {
+            std::free(path);
+            face->font = {};
+        }
+        // i hate lpwide strings i hate lpwide strings i hate lpwide strings
+    } else if (font.name) {
+        face->font.lfWeight = FW_NORMAL;
+        face->font.lfCharSet = DEFAULT_CHARSET;
+        lstrcpynW(face->font.lfFaceName, font.name, LF_FACESIZE);
+    }
+
+    if (face->font.lfFaceName[0] && FontExists(face->font)) {
+        return true;
+    }
+
+    FreeFontFace(face);
+    face->size = font.size;
+    return false;
+}
+
+void FreeFontFace(FontFace* face) {
+    if (face->file) {
+        RemoveFontResourceExW(face->file, FR_PRIVATE, nullptr);
+        std::free(face->file);
+    }
+
+    *face = {};
 }
 
 void MakeOpaque(const Canvas& canvas) {

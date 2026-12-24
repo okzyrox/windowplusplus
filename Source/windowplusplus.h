@@ -139,6 +139,13 @@ struct Image {
     int height = 0;
 };
 
+// A font that is loaded & ready
+struct FontFace {
+    LOGFONTW font = {};
+    int size = 0; // Same as Font.
+    wchar_t* file = nullptr;
+};
+
 /// Utility:
 
 // Load a natively supported image into memory. (PNG, BMP, GIF, JPEG / anything WIC supports)
@@ -146,6 +153,12 @@ bool LoadImageFile(const wchar_t* path, Image* image);
 
 // Free image memory.
 void FreeImage(Image* image);
+
+// Loads a font by its file or name.
+bool LoadFontFace(const Font& font, FontFace* face);
+
+// Unloads the font and its file.
+void FreeFontFace(FontFace* face);
 
 // Set whether the window is opaque or should support transparency on pixels.
 void MakeOpaque(const Canvas& canvas);
