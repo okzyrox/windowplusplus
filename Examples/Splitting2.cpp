@@ -135,6 +135,18 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int nCmdShow) {
     options.paint = PaintBody;
     options.message = OnMessage;
     options.maximizeButton = false;
+
+    // Theme!
+    options.palette.titleBar = RGB(122, 14, 38);
+    options.palette.inactiveTitleBar = RGB(66, 14, 26);
+    options.palette.text = RGB(255, 226, 230);
+    options.palette.inactiveText = RGB(176, 124, 134);
+    options.palette.border = RGB(168, 28, 58);
+    options.palette.buttonHover = RGB(156, 26, 54);
+    options.palette.buttonPressed = RGB(88, 8, 26);
+    options.palette.closeHover = RGB(226, 38, 66);
+    options.palette.closePressed = RGB(176, 20, 46);
+
     options.user = &data;
 
     wpp::ez::SplitOptions split;

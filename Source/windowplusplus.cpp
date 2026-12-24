@@ -39,7 +39,6 @@ constexpr COLORREF COLOR_WHITE = RGB(255, 255, 255);
 constexpr COLORREF COLOR_BLACK = RGB(0, 0, 0);
 constexpr COLORREF DEFAULT_CAPTION_COLOR = COLOR_WHITE;
 constexpr COLORREF CLOSE_BUTTON_ACTIVE_COLOR = RGB(232, 17, 35);
-constexpr COLORREF CLOSE_BUTTON_TEXT_COLOR = COLOR_WHITE;
 constexpr uint32_t ACTIVE_FRAME_PIXEL = 0xBF2F2F2F;
 constexpr uint32_t INACTIVE_FRAME_PIXEL = 0x842F2F2F;
 constexpr uint32_t INNER_FRAME_PIXEL = 0x08080808;
@@ -130,6 +129,7 @@ struct State {
     UINT dpi;
     int titleBarHeight;
     TitleBarTheme theme;
+    Palette palette;
     HFONT captionFont;
     HFONT glyphFont;
     HICON captionIcon;
@@ -181,25 +181,41 @@ bool IsDark(COLORREF c) {
     return GetRValue(c) * 299 + GetGValue(c) * 587 + GetBValue(c) * 114 < 128 * 1000;
 }
 
+COLORREF ColorOr(COLORREF color, COLORREF fallback) {
+    return color == COLOR_AUTO ? fallback : color;
+}
+
+COLORREF ContrastColor(COLORREF background) {
+    return IsDark(background) ? COLOR_WHITE : COLOR_BLACK;
+}
+
 CaptionPalette GetCaptionPalette(const State* s) {
-    COLORREF background = s->isWindowActive ? s->theme.active : s->theme.inactive;
-    COLORREF foreground = IsDark(background) ? COLOR_WHITE : COLOR_BLACK;
+    const Palette& custom = s->palette;
+
+    COLORREF background = s->isWindowActive ? ColorOr(custom.titleBar, s->theme.active) : ColorOr(custom.inactiveTitleBar, ColorOr(custom.titleBar, s->theme.inactive));
+    COLORREF foreground = ColorOr(custom.text, ContrastColor(background));
 
     return {
         background,
         foreground,
-        Blend(background, foreground, INACTIVE_FOREGROUND_BLEND)
+        ColorOr(custom.inactiveText, Blend(background, foreground, INACTIVE_FOREGROUND_BLEND))
     };
 }
 
 CaptionButtonPalette GetCaptionButtonPalette(const State* s, int button, bool pressed, const CaptionPalette& caption) {
-    int blend = pressed ? BUTTON_PRESSED_BLEND : BUTTON_HOVER_BLEND;
-    COLORREF mainBackground = Blend(caption.background, caption.foreground, blend);
-    COLORREF mainGlyph = caption.foreground;
+    const Palette& custom = s->palette;
+    COLORREF mainBackground;
+    COLORREF mainGlyph;
 
     if (button == BUTTON_CLOSE) {
-        mainBackground = pressed ? Blend(caption.background, CLOSE_BUTTON_ACTIVE_COLOR, CLOSE_BUTTON_PRESSED_BLEND) : CLOSE_BUTTON_ACTIVE_COLOR;
-        mainGlyph = CLOSE_BUTTON_TEXT_COLOR;
+        COLORREF hover = ColorOr(custom.closeHover, CLOSE_BUTTON_ACTIVE_COLOR);
+        mainBackground = pressed ? ColorOr(custom.closePressed, Blend(caption.background, hover, CLOSE_BUTTON_PRESSED_BLEND)) : hover;
+        mainGlyph = ContrastColor(hover);
+    } else {
+        COLORREF hover = ColorOr(custom.buttonHover, Blend(caption.background, caption.foreground, BUTTON_HOVER_BLEND));
+        COLORREF press = custom.buttonHover == COLOR_AUTO ? Blend(caption.background, caption.foreground, BUTTON_PRESSED_BLEND) : Blend(hover, caption.foreground, BUTTON_HOVER_BLEND);
+        mainBackground = pressed ? ColorOr(custom.buttonPressed, press) : hover;
+        mainGlyph = caption.foreground;
     }
 
     return {
@@ -214,8 +230,12 @@ uint32_t OpaquePixel(COLORREF color) {
 }
 
 FramePalette GetFramePalette(const State* s) {
-    if (s->isWindowActive && s->theme.accent) {
-        COLORREF accent = Blend(s->theme.active, DEFAULT_CAPTION_COLOR, ACCENT_FRAME_BLEND);
+    const Palette& custom = s->palette;
+    bool colored = s->isWindowActive && (s->theme.accent || custom.titleBar != COLOR_AUTO);
+
+    if (colored || custom.border != COLOR_AUTO) {
+        COLORREF titleBar = ColorOr(custom.titleBar, s->theme.active);
+        COLORREF accent = ColorOr(custom.border, Blend(titleBar, DEFAULT_CAPTION_COLOR, ACCENT_FRAME_BLEND));
         uint32_t pixel = OpaquePixel(accent);
         return { 
             pixel, 
@@ -1510,6 +1530,7 @@ State* CreateState(HWND hwnd, const Options& options) {
     s->user = options.user;
     s->iconSource = options.icon;
     s->titlePosition = options.titlePosition;
+    s->palette = options.palette;
     s->recentButton = BUTTON_NONE;
     s->pressedButton = BUTTON_NONE;
     s->dpi = GetDpiForWindow(hwnd);
@@ -1753,6 +1774,13 @@ HWND CreateWPPWindow(const Options& options) {
 
 void Redraw(HWND hwnd) {
     if (State* s = GetState(hwnd)) {
+        Render(s);
+    }
+}
+
+void SetPalette(HWND hwnd, const Palette& palette) {
+    if (State* s = GetState(hwnd)) {
+        s->palette = palette;
         Render(s);
     }
 }

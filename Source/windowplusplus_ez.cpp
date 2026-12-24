@@ -36,6 +36,8 @@ struct Grid {
 
 struct SplitView {
     HWND hwnd;
+    PaintCallback paint;
+    PaintCallback overlay;
     MessageCallback message;
     void* user;
 
@@ -269,6 +271,18 @@ void FreeView(SplitView* v) {
     std::free(v);
 }
 
+void OnSplitPaint(HWND hwnd, const Canvas& canvas, void* user) {
+    // Swap as view through userdata
+    // although directly casting is probably bad, so maybe a seperate struct ptr might be better at some point
+    const SplitView* v = static_cast<SplitView*>(user);
+    v->paint(hwnd, canvas, v->user);
+}
+
+void OnSplitOverlay(HWND hwnd, const Canvas& canvas, void* user) {
+    const SplitView* v = static_cast<SplitView*>(user);
+    v->overlay(hwnd, canvas, v->user);
+}
+
 bool OnSplitMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT* result, void* user) {
     SplitView* v = static_cast<SplitView*>(user);
     MessageCallback message = v->message;
@@ -340,6 +354,8 @@ HWND CreateBasicSplittableWindow(const Options& options, const SplitOptions& spl
         return nullptr;
     }
 
+    v->paint = options.paint;
+    v->overlay = options.overlay;
     v->message = options.message;
     v->user = options.user;
     v->splitTitleBar = split.splitTitleBar;
@@ -354,6 +370,8 @@ HWND CreateBasicSplittableWindow(const Options& options, const SplitOptions& spl
     }
 
     Options wrapped = options;
+    wrapped.paint = options.paint ? OnSplitPaint : nullptr;
+    wrapped.overlay = options.overlay ? OnSplitOverlay : nullptr;
     wrapped.message = OnSplitMessage;
     wrapped.user = v;
 

@@ -100,6 +100,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int nCmdShow) {
     wpp::Options options;
     options.title = L"Splitting Example";
     options.topmost = true;
+    options.palette.titleBar = RGB(20, 60, 40);
+    options.palette.text = RGB(255, 210, 90);
     options.paint = PaintBody;
     options.message = OnMessage;
     options.user = &split;

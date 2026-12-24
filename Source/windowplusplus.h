@@ -40,10 +40,25 @@ struct Font {
     int size = 0; // Scaled by DPI.
 };
 
+constexpr COLORREF COLOR_AUTO = CLR_INVALID;
+struct Palette { // Auto colors are based on the theme, or others that are set.
+    COLORREF titleBar = COLOR_AUTO;
+    COLORREF inactiveTitleBar = COLOR_AUTO;
+    COLORREF text = COLOR_AUTO; // also the button icons
+    COLORREF inactiveText = COLOR_AUTO;
+    COLORREF border = COLOR_AUTO; // Only goes around the titlebar
+
+    COLORREF buttonHover = COLOR_AUTO;
+    COLORREF buttonPressed = COLOR_AUTO;
+    COLORREF closeHover = COLOR_AUTO;
+    COLORREF closePressed = COLOR_AUTO;
+};
+
 struct Options {
     const wchar_t* title = L"";
     TitlePosition titlePosition = TitlePosition::Left;
     Font titleFont; // A custom font for the title text.
+    Palette palette; // Overrides the user's theme.
     HICON icon = nullptr;
 
     int x = 200;
@@ -72,6 +87,9 @@ HWND CreateWPPWindow(const Options& options);
 
 // Request that the window be redrawn, via wpp.
 void Redraw(HWND hwnd);
+
+// Changes the titlebar colors.
+void SetPalette(HWND hwnd, const Palette& palette);
 
 // Get the rectangle of the body (canvas) area in window coordinates.
 RECT GetBodyRect(HWND hwnd);
