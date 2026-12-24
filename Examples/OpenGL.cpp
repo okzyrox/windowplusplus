@@ -149,7 +149,7 @@ void AnimateScene(HWND hwnd, SceneData& scene) {
     scene.splitDur = std::fmod(scene.splitDur + elapsed, SPLIT_ANIM_DUR);
     // Wait!!
     float open = 0.5f - 0.5f * std::cos(scene.splitDur / SPLIT_ANIM_DUR * 6.2831853f);
-    if (!scene.isDragging && !IsZoomed(hwnd) && !IsIconic(hwnd)) {
+    if (!scene.isDragging && !IsZoomed(hwnd) && !IsIconic(hwnd) && !wpp::IsAnimating(hwnd)) {
 
         scene.gap = int(wpp::Scale(hwnd, GAP_SIZE) * open);
 

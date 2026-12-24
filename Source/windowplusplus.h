@@ -74,6 +74,10 @@ struct Piece {
 // Shows only the given pieces of the window. Can be reset with count = 0.
 void SetPieces(HWND hwnd, const Piece* pieces, int count);
 
+// If windows is still animating the window, and if so then any things like movements on apps
+// should be paused or stopped until its done, otherwise it causes really bad visual bugs!!
+bool IsAnimating(HWND hwnd);
+
 // Converts a screen position to relative window coordinates.
 POINT GetWindowPoint(HWND hwnd, POINT screen);
 

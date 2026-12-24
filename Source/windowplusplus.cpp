@@ -53,6 +53,10 @@ constexpr DWORD FADE_MS = 180;
 
 // Unlikely to clash hopefully.
 constexpr UINT_PTR FADE_TIMER = 0x53504C54;
+constexpr UINT_PTR ANIMATION_TIMER = 0x53504C55;
+
+// A bit longer than the window animations, which windows never tells us the end of....
+constexpr UINT ANIMATION_MS = 300;
 
 struct CaptionPalette {
     COLORREF background;
@@ -108,6 +112,9 @@ struct State {
     // Pieces
     Piece* pieces;
     int pieceCount;
+    Piece* awaitedPieces;
+    int awaitedCount;
+    bool isAwaitingPieces;
     RECT view; // The actual window, relative to the top left of the whole one
     SIZE normalSize; // Before being maximized
     RECT normalView;
@@ -117,6 +124,7 @@ struct State {
     bool isMaximized; // Unlike IsZoomed, this only changes once windows is finished with it
     bool isMinimized;
     bool isRescaling;
+    bool isAnimating; // Opening, maximizing or restoring
 
     UINT dpi;
     int titleBarHeight;
@@ -690,6 +698,34 @@ bool HasPieces(const State* s) {
     return !s->isMaximized && s->pieceCount > 0;
 }
 
+// Need to wait for animations to finish otherwise the pieces will get swapped mid animation
+// Windows I love you and I hate you.
+bool CanChangePieces(const State* s) {
+    return !s->isAnimating && !s->isMaximized && !s->isMinimized;
+}
+
+void ApplyPieces(State* s) {
+    if (s->isAwaitingPieces) {
+        std::swap(s->pieces, s->awaitedPieces);
+        s->pieceCount = s->awaitedCount;
+        s->isAwaitingPieces = false;
+    }
+}
+
+void StartAnimation(State* s) {
+    s->isAnimating = true;
+    SetTimer(s->hwnd, ANIMATION_TIMER, ANIMATION_MS, nullptr);
+}
+
+void EndAnimation(State* s) {
+    s->isAnimating = false;
+    KillTimer(s->hwnd, ANIMATION_TIMER);
+
+    if (CanChangePieces(s)) {
+        ApplyPieces(s);
+    }
+}
+
 RECT PieceView(const State* s) {
     if (!HasPieces(s)) {
         return WholeRect(s);
@@ -1009,6 +1045,12 @@ void HandleSize(State* s, WPARAM type, LPARAM* lParam) {
     bool wasMaximized = s->isMaximized;
     s->isMaximized = type == SIZE_MAXIMIZED;
 
+    if (s->isMinimized || s->isMaximized != wasMaximized) {
+        StartAnimation(s);
+    } else if (s->isAnimating && (w != Width(s->view) || h != Height(s->view))) {
+        EndAnimation(s);
+    }
+
     SIZE size = { 
         w,
         h
@@ -1088,7 +1130,19 @@ LRESULT HandleMessage(State* s, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             return 0;
 
+        case WM_SHOWWINDOW:
+            if (wParam) {
+                StartAnimation(s);
+            }
+
+            break;
+
         case WM_ENTERSIZEMOVE:
+            if (s->isAnimating) {
+                EndAnimation(s);
+                Render(s);
+            }
+
             s->isDragging = true;
             break;
 
@@ -1155,6 +1209,15 @@ LRESULT HandleMessage(State* s, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                 )) {
                     KillTimer(hwnd, FADE_TIMER);
+                }
+
+                return 0;
+            }
+
+            if (wParam == ANIMATION_TIMER) {
+                if (!s->isDragging) {
+                    EndAnimation(s);
+                    Render(s);
                 }
 
                 return 0;
@@ -1298,6 +1361,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         FreeCanvasBuffer(&s->output);
         std::free(s->pieces);
+        std::free(s->awaitedPieces);
         std::free(s);
     }
 
@@ -1506,17 +1570,27 @@ void SetPieces(HWND hwnd, const Piece* pieces, int count) {
         return;
     }
 
-    if (count <= 0) {
-        s->pieceCount = 0;
-        return;
+    if (count > 0) {
+        auto* copy = static_cast<Piece*>(std::realloc(s->awaitedPieces, count * sizeof(Piece)));
+        if (!copy) {
+            return;
+        }
+
+        std::copy_n(pieces, count, copy);
+        s->awaitedPieces = copy;
     }
 
-    auto* copy = static_cast<Piece*>(std::realloc(s->pieces, count * sizeof(Piece)));
-    if (copy) {
-        std::copy_n(pieces, count, copy);
-        s->pieces = copy;
-        s->pieceCount = count;
+    s->awaitedCount = std::max(0, count);
+    s->isAwaitingPieces = true;
+
+    if (CanChangePieces(s)) {
+        ApplyPieces(s);
     }
+}
+
+bool IsAnimating(HWND hwnd) {
+    State* s = GetState(hwnd);
+    return s && s->isAnimating;
 }
 
 POINT GetWindowPoint(HWND hwnd, POINT screen) {
