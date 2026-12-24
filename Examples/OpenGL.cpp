@@ -282,6 +282,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int nCmdShow) {
     wpp::Options options;
     options.title = title;
     options.titlePosition = wpp::TitlePosition::Center;
+    options.titleFont.file = L"Examples/assets/Montserrat-Medium.ttf";
+    options.titleFont.size = 16;
     options.topmost = true;
     options.paint = PaintBody;
     options.message = OnMessage;

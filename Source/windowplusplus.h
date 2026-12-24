@@ -34,9 +34,16 @@ enum class TitlePosition {
     Center
 };
 
+struct Font {
+    const wchar_t* file = nullptr; // relative path to a TTF or OTF font.
+    const wchar_t* name = nullptr; // An installed font by the name. probably more risky
+    int size = 0; // Scaled by DPI.
+};
+
 struct Options {
     const wchar_t* title = L"";
     TitlePosition titlePosition = TitlePosition::Left;
+    Font titleFont; // A custom font for the title text.
     HICON icon = nullptr;
 
     int x = 200;

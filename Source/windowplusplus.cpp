@@ -10,6 +10,7 @@
 #include <windowsx.h>
 #include <uxtheme.h>
 #include <wincodec.h>
+#include <dwrite.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -133,7 +134,12 @@ struct State {
     HFONT glyphFont;
     HICON captionIcon;
     HICON iconSource; // Not owned.
+
+    // Customisation
     TitlePosition titlePosition;
+    LOGFONTW titleFont;
+    int titleFontSize;
+    wchar_t* titleFontFile;
 
     // Buttons
     bool isWindowActive;
@@ -294,6 +300,155 @@ int GlyphSize(const State* s) {
     return 10;
 }
 
+bool FetchFontFile(const wchar_t* path, const wchar_t* name, LOGFONTW* font) {
+    // Loading this here so I dont have to deal with more things to link (lazy)
+    HMODULE library = LoadLibraryExW(L"dwrite.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto create = library ? reinterpret_cast<decltype(&DWriteCreateFactory)>(
+        reinterpret_cast<void*>(GetProcAddress(library, "DWriteCreateFactory"))
+    ) : nullptr;
+
+    IDWriteFactory* factory = nullptr;
+    IDWriteGdiInterop* interop = nullptr;
+    IDWriteFontFile* file = nullptr;
+    BOOL supported = FALSE;
+    DWRITE_FONT_FILE_TYPE fileType = DWRITE_FONT_FILE_TYPE_UNKNOWN;
+    DWRITE_FONT_FACE_TYPE faceType = DWRITE_FONT_FACE_TYPE_UNKNOWN;
+    UINT32 count = 0;
+    bool found = false;
+
+    bool ok =
+        create &&
+        SUCCEEDED(create(
+            DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&factory)
+        )) &&
+        SUCCEEDED(factory->GetGdiInterop(&interop)) && // "LOGFONT?"
+        SUCCEEDED(factory->CreateFontFileReference(path, nullptr, &file)) && // "Is a font file?"
+        SUCCEEDED(file->Analyze(&supported, &fileType, &faceType, &count)) && // "Supported font file"
+        supported;
+
+    for (UINT32 i = 0; ok && !found && i < count; ++i) {
+        IDWriteFontFace* face = nullptr;
+        if (FAILED(factory->CreateFontFace(faceType, 1, &file, i, DWRITE_FONT_SIMULATIONS_NONE, &face))) {
+            continue;
+        }
+
+        // Quite messy.. maybe could use like stb?
+        found = SUCCEEDED(interop->ConvertFontFaceToLOGFONT(face, font)) && (!name || lstrcmpiW(name, font->lfFaceName) == 0);
+        face->Release();
+    }
+
+    if (file) {
+        file->Release();
+    }
+
+    if (interop) {
+        interop->Release();
+    }
+
+    if (factory) {
+        factory->Release();
+    }
+
+    return found;
+}
+
+int CALLBACK OnFontFound(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM found) {
+    *reinterpret_cast<bool*>(found) = true;
+    return 0;
+}
+
+bool FontExists(const LOGFONTW& font) {
+    LOGFONTW search = {};
+    search.lfCharSet = DEFAULT_CHARSET;
+    lstrcpynW(search.lfFaceName, font.lfFaceName, LF_FACESIZE);
+
+    bool found = false;
+    HDC dc = CreateCompatibleDC(nullptr);
+    // Random from available (hack)
+    // better than nothing
+    EnumFontFamiliesExW(dc, &search, OnFontFound, reinterpret_cast<LPARAM>(&found), 0);
+    DeleteDC(dc);
+
+    return found;
+}
+
+wchar_t* FullPath(const wchar_t* path) {
+    DWORD size = GetFullPathNameW(path, 0, nullptr, nullptr);
+    auto* full = static_cast<wchar_t*>(size ? std::malloc(size * sizeof(wchar_t)) : nullptr);
+
+    if (full) {
+        GetFullPathNameW(path, size, full, nullptr);
+    }
+
+    return full;
+}
+
+void FreeTitleFont(State* s) {
+    if (s->titleFontFile) {
+        RemoveFontResourceExW(s->titleFontFile, FR_PRIVATE, nullptr);
+        std::free(s->titleFontFile);
+    }
+
+    s->titleFontFile = nullptr;
+    s->titleFont = {};
+}
+
+void LoadTitleFont(State* s, const Font& font) {
+    s->titleFontSize = font.size;
+    if (font.file) {
+        wchar_t* path = FullPath(font.file);
+
+        if (path && FetchFontFile(path, font.name, &s->titleFont) && AddFontResourceExW(path, FR_PRIVATE, nullptr)) {
+            s->titleFontFile = path;
+        } else {
+            std::free(path);
+            s->titleFont = {};
+        }
+        // i hate lpwide strings i hate lpwide strings i hate lpwide strings
+    } else if (font.name) {
+        s->titleFont.lfWeight = FW_NORMAL;
+        lstrcpynW(s->titleFont.lfFaceName, font.name, LF_FACESIZE);
+    }
+
+    if (s->titleFont.lfFaceName[0] && !FontExists(s->titleFont)) {
+        FreeTitleFont(s);
+    }
+}
+
+HFONT CreateTitleFont(const State* s, LOGFONTW font) {
+    if (s->titleFont.lfFaceName[0]) {
+        font.lfWeight = s->titleFont.lfWeight;
+        font.lfItalic = s->titleFont.lfItalic;
+        font.lfCharSet = DEFAULT_CHARSET;
+        lstrcpynW(font.lfFaceName, s->titleFont.lfFaceName, LF_FACESIZE);
+    } else if (s->titleFontSize <= 0) {
+        return CreateFontIndirectW(&font);
+    }
+
+    if (s->titleFontSize > 0) {
+        font.lfHeight = -Scale(s, s->titleFontSize);
+    }
+
+    HFONT created = CreateFontIndirectW(&font);
+    HDC dc = CreateCompatibleDC(nullptr);
+    HGDIOBJ old = SelectObject(dc, created);
+    TEXTMETRICW metrics = {};
+
+    GetTextMetricsW(dc, &metrics);
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    int space = GetSystemMetricsForDpi(SM_CYCAPTION, s->dpi);
+
+    if (metrics.tmHeight > space) {
+        DeleteObject(created);
+        // Cut off if taller
+        font.lfHeight = -std::max(1, MulDiv(metrics.tmHeight - metrics.tmInternalLeading, space, metrics.tmHeight));
+        created = CreateFontIndirectW(&font);
+    }
+
+    return created;
+}
+
 void FreeTitleBarResources(State* s) {
     if (s->captionFont) {
         DeleteObject(s->captionFont);
@@ -325,7 +480,7 @@ void LoadTitleBarResources(State* s) {
         s->dpi
     );
 
-    s->captionFont = CreateFontIndirectW(&metrics.lfCaptionFont);
+    s->captionFont = CreateTitleFont(s, metrics.lfCaptionFont);
     s->glyphFont = CreateFontW(
         -GlyphSize(s), 0, 0, 0,
         FW_NORMAL,
@@ -1360,6 +1515,7 @@ State* CreateState(HWND hwnd, const Options& options) {
     s->dpi = GetDpiForWindow(hwnd);
 
     LoadTheme(s);
+    LoadTitleFont(s, options.titleFont);
     LoadTitleBarResources(s);
     UpdateMetrics(s);
 
@@ -1410,6 +1566,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_NCDESTROY && s) {
         SetWindowLongPtrW(hwnd, 0, 0);
         FreeTitleBarResources(s);
+        FreeTitleFont(s);
 
         if (s->bitmap) {
             DeleteObject(s->bitmap);
