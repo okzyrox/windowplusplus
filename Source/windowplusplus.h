@@ -54,6 +54,8 @@ struct Palette { // Auto colors are based on the theme, or others that are set.
     COLORREF closePressed = COLOR_AUTO;
 };
 
+constexpr int CENTERED = CW_USEDEFAULT;
+
 struct Options {
     const wchar_t* title = L"";
     TitlePosition titlePosition = TitlePosition::Left;
@@ -61,8 +63,9 @@ struct Options {
     Palette palette; // Overrides the user's theme.
     HICON icon = nullptr;
 
-    int x = 200;
-    int y = 150;
+    int x = CENTERED; // If unset then its centered
+    int y = CENTERED; // If unset then its centered
+
     // Scaled by DPI.
     int width = 600;
     int height = 400;

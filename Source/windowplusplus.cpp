@@ -1981,6 +1981,21 @@ LRESULT CALLBACK PieceProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+void CenterWindow(HWND hwnd, bool horizontal, bool vertical) {
+    MONITORINFO monitor = {};
+    monitor.cbSize = sizeof(monitor);
+    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        return;
+    }
+    RECT window;
+    GetWindowRect(hwnd, &window);
+
+    const RECT& work = monitor.rcWork;
+    int x = horizontal ? work.left + std::max(0, (Width(work) - Width(window)) / 2) : window.left;
+    int y = vertical ? work.top + std::max(0, (Height(work) - Height(window)) / 2) : window.top;
+    SetWindowPos(hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 uint32_t Fade(uint32_t pixel, uint32_t keep) {
     uint32_t result = 0;
     for (int shift = 0; shift < 32; shift += 8) {
@@ -2116,7 +2131,8 @@ HWND CreateWPPWindow(const Options& options) {
         (options.resizable ? WS_THICKFRAME : 0) |
         (options.minimizeButton ? WS_MINIMIZEBOX : 0) |
         (options.maximizeButton && options.resizable ? WS_MAXIMIZEBOX : 0),
-        options.x, options.y,
+        options.x == CENTERED ? 0 : options.x,
+        options.y == CENTERED ? 0 : options.y,
         options.width, options.height,
         nullptr,
         nullptr,
@@ -2145,6 +2161,7 @@ HWND CreateWPPWindow(const Options& options) {
         std::max(lowest.cy, std::min(LONG(Scale(s, options.height)), highest.cy)),
         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
     );
+    CenterWindow(hwnd, options.x == CENTERED, options.y == CENTERED);
 
     if (!s->pixels) {
         RECT client;
