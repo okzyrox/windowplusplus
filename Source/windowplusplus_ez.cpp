@@ -5,6 +5,7 @@
 #include "windowplusplus_ez.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
 #ifdef _MSC_VER
@@ -16,14 +17,29 @@ namespace wpp::ez { // Begin WPP::EZ Namespace
 namespace { // Begin Global Namespace
 
 const wchar_t* VIEW_PROP = L"WPPSplitView";
+constexpr UINT_PTR PART_ANIM_TIMER = 0x455A5054;
 
 /// Scaled by DPI
 /// Always empty
 constexpr int ICON_BLANK_WIDTH = 2; // Between the icon and the title
 constexpr int BUTTONS_BLANK_WIDTH = 4; // Between the title and the buttons
 
+struct Motion {
+    bool isMoving;
+    bool isResizing;
+    double elapsed;
+    double duration;
+    Easing easing;
+    POINT from;
+    POINT to;
+    SIZE fromSize;
+    SIZE toSize;
+};
+
 struct Part {
     POINT offset;
+    SIZE size; // size in grid
+    Motion motion;
     int order; // Z Order (highter to lower)
 };
 
@@ -46,6 +62,7 @@ struct SplitView {
     bool splitTitleBar;
     TitlePosition titlePosition;
     int topOrder;
+    LONGLONG lastTick; // Of the animations
 
     bool isCreating;
     bool isDraggingWindow;
@@ -74,17 +91,21 @@ POINT PartPosition(const Grid& grid, int column, int row) {
     return { offset.x + grid.gap.cx * column, offset.y + grid.gap.cy * row };
 }
 
-RECT PartRect(const SplitView* v, int column, int row) {
+RECT PartRect(const SplitView* v, const Grid& grid, int column, int row) {
     RECT body = GetBodyRect(v->hwnd);
     int width = body.right - body.left;
     int height = body.bottom - body.top;
 
     return {
-        MulDiv(width, column, v->grid.columns),
-        body.top + MulDiv(height, row, v->grid.rows),
-        MulDiv(width, column + 1, v->grid.columns),
-        body.top + MulDiv(height, row + 1, v->grid.rows)
+        MulDiv(width, column, grid.columns),
+        body.top + MulDiv(height, row, grid.rows),
+        MulDiv(width, column + 1, grid.columns),
+        body.top + MulDiv(height, row + 1, grid.rows)
     };
+}
+
+RECT PartRect(const SplitView* v, int column, int row) {
+    return PartRect(v, v->grid, column, row);
 }
 
 bool CopyGrid(Grid* to, const Grid& from) {
@@ -122,7 +143,37 @@ struct PieceList {
 
 void AddPiece(PieceList* list, RECT source, POINT offset, bool attached = false) {
     if (source.right > source.left && source.bottom > source.top) {
-        list->pieces[list->count++] = { source, offset, attached };
+        Piece piece = {};
+        piece.source = source;
+        piece.offset = offset;
+        piece.attached = attached;
+        list->pieces[list->count++] = piece;
+    }
+}
+
+void AddPartPiece(const SplitView* v, PieceList* list, int column, int row, const RECT& source, bool attached) {
+    POINT offset = PartPosition(v->grid, column, row);
+    SIZE size = GetPart(v->grid, column, row)->size;
+    if (size.cx <= 0 || size.cy <= 0) {
+        AddPiece(list, source, offset, attached);
+        return;
+    }
+
+    RECT part = PartRect(v, column, row);
+    int width = std::max(1L, part.right - part.left);
+    int height = std::max(1L, part.bottom - part.top);
+
+    RECT to = {
+        part.left + MulDiv(source.left - part.left, size.cx, width),
+        part.top + MulDiv(source.top - part.top, size.cy, height),
+        part.left + MulDiv(source.right - part.left, size.cx, width),
+        part.top + MulDiv(source.bottom - part.top, size.cy, height)
+    };
+
+    int count = list->count;
+    AddPiece(list, source, { offset.x + to.left - source.left, offset.y + to.top - source.top }, attached);
+    if (list->count > count) {
+        list->pieces[count].size = { std::max(1L, to.right - to.left), std::max(1L, to.bottom - to.top) };
     }
 }
 
@@ -178,7 +229,7 @@ bool IsSplit(const Grid& grid) {
     }
 
     return std::any_of(grid.parts, grid.parts + grid.columns * grid.rows, [](const Part& part) {
-        return part.offset.x != 0 || part.offset.y != 0;
+        return part.offset.x != 0 || part.offset.y != 0 || part.size.cx != 0 || part.size.cy != 0;
     });
 }
 
@@ -213,11 +264,10 @@ void UpdatePieces(const SplitView* v) {
         for (int i = 0; i < count; ++i) {
             int column = order[i] % grid.columns;
             int row = order[i] / grid.columns;
-            POINT position = PartPosition(grid, column, row);
 
-            AddPiece(&list, PartRect(v, column, row), position);
+            AddPartPiece(v, &list, column, row, PartRect(v, column, row), false);
             if (row == 0 && v->splitTitleBar) {
-                AddPiece(&list, TitleRect(v, column), position, true);
+                AddPartPiece(v, &list, column, row, TitleRect(v, column), true);
             }
         }
 
@@ -257,6 +307,128 @@ void ApplyGrid(SplitView* v) {
     }
 
     Redraw(v->hwnd);
+}
+
+/// Animations
+
+double Ease(Easing easing, double t) {
+    if (t >= 1) {
+        return 1;
+    }
+
+    double left = 1 - t;
+    switch (easing) {
+        /// Source: https://easings.net
+        case Easing::Linear:
+            return t;
+        case Easing::In:
+            return t * t * t;
+        case Easing::Out:
+            return 1 - left * left * left;
+        case Easing::InOut:
+            return t < 0.5 ? 4 * t * t * t : 1 - 4 * left * left * left;
+        case Easing::Overshoot:
+            return 1 - left * left * (2.7 * left - 1.7);
+        case Easing::Elastic:
+            return 1 - std::pow(2, -10 * t) * std::cos(t * 20.943951);
+        case Easing::Bounce: {
+            const double starts[] = { 1.5, 2.25, 2.625 };
+            const double floors[] = { 0.75, 0.9375, 0.984375 };
+            double x = t * 2.75;
+            if (x < 1) {
+                return x * x;
+            }
+
+            int i = x < 2 ? 0 : x < 2.5 ? 1 : 2;
+            return (x - starts[i]) * (x - starts[i]) + floors[i];
+        }
+    }
+
+    return t;
+}
+
+LONG EaseBetween(LONG from, LONG to, double amount) {
+    return LONG(std::lround(from + (to - from) * amount));
+}
+
+SIZE GridSize(const SplitView* v, int column, int row) {
+    RECT r = PartRect(v, v->awaitedGrid, column, row);
+    return { r.right - r.left, r.bottom - r.top };
+}
+
+bool IsInMotion(const Part& part) {
+    return part.motion.isMoving || part.motion.isResizing;
+}
+
+void AdvancePart(SplitView* v, int column, int row, double seconds) {
+    Part* part = GetPart(v->awaitedGrid, column, row);
+    Motion& motion = part->motion;
+    motion.elapsed += seconds;
+
+    bool isDone = motion.elapsed >= motion.duration;
+    double amount = isDone ? 1 : Ease(motion.easing, motion.elapsed / motion.duration);
+
+    if (motion.isMoving) {
+        part->offset = {
+            EaseBetween(motion.from.x, motion.to.x, amount),
+            EaseBetween(motion.from.y, motion.to.y, amount)
+        };
+    }
+
+    if (motion.isResizing) {
+        part->size = {
+            std::max(1L, EaseBetween(motion.fromSize.cx, motion.toSize.cx, amount)),
+            std::max(1L, EaseBetween(motion.fromSize.cy, motion.toSize.cy, amount))
+        };
+
+        SIZE normal = GridSize(v, column, row);
+        if (isDone && part->size.cx == normal.cx && part->size.cy == normal.cy) {
+            part->size = {};
+        }
+    }
+
+    if (isDone) {
+        motion = {};
+    }
+}
+
+LONGLONG GetTick() {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
+void AdvanceAnimations(SplitView* v) {
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    LONGLONG now = GetTick();
+    double seconds = double(now - v->lastTick) / frequency.QuadPart;
+    v->lastTick = now;
+
+    // Waits until parts are visible somewhere
+    if (IsAnimating(v->hwnd) || IsIconic(v->hwnd) || IsZoomed(v->hwnd)) {
+        return;
+    }
+
+    const Grid& grid = v->awaitedGrid;
+    bool hasMoved = false;
+    bool isActive = false;
+
+    for (int i = 0; i < grid.columns * grid.rows; ++i) {
+        if (IsInMotion(grid.parts[i])) {
+            AdvancePart(v, i % grid.columns, i / grid.columns, seconds);
+            hasMoved = true;
+            isActive = isActive || IsInMotion(grid.parts[i]);
+        }
+    }
+
+    if (!isActive) {
+        KillTimer(v->hwnd, PART_ANIM_TIMER);
+        v->lastTick = 0;
+    }
+    if (hasMoved) {
+        ApplyGrid(v);
+    }
 }
 
 void StopDraggingPart(SplitView* v) {
@@ -310,6 +482,14 @@ bool OnSplitMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT* 
             v->isDraggingWindow = false;
             if (CopyGrid(&v->grid, v->awaitedGrid)) {
                 UpdatePieces(v);
+            }
+
+            break;
+
+        case WM_TIMER:
+            if (wParam == PART_ANIM_TIMER) {
+                AdvanceAnimations(v);
+                return true;
             }
 
             break;
@@ -419,8 +599,52 @@ void MovePart(HWND hwnd, int column, int row, int x, int y) {
 
     if (part) {
         part->offset = { x, y };
+        part->motion.isMoving = false;
         ApplyGrid(v);
     }
+}
+
+void AnimatePart(HWND hwnd, int column, int row, const PartAnimation& animation) {
+    SplitView* v = GetView(hwnd);
+    Part* part = v ? GetPart(v->awaitedGrid, column, row) : nullptr;
+    if (!part) {
+        return;
+    }
+
+    SIZE size = part->size.cx > 0 ? part->size : GridSize(v, column, row);
+    SIZE target = {
+        animation.targetSize.cx > 0 ? animation.targetSize.cx : size.cx,
+        animation.targetSize.cy > 0 ? animation.targetSize.cy : size.cy
+    };
+
+    Motion motion = {};
+    motion.isMoving = true;
+    motion.isResizing = target.cx != size.cx || target.cy != size.cy;
+    motion.duration = animation.duration;
+    motion.easing = animation.easing;
+    motion.from = part->offset;
+    motion.to = animation.target;
+    motion.fromSize = size;
+    motion.toSize = target;
+    part->motion = motion;
+
+    if (v->isDraggingPart && v->dragColumn == column && v->dragRow == row) {
+        StopDraggingPart(v);
+    }
+
+    if (!(animation.duration > 0)) {
+        AdvancePart(v, column, row, 0);
+        ApplyGrid(v);
+    } else if (!v->lastTick) {
+        v->lastTick = GetTick();
+        SetTimer(hwnd, PART_ANIM_TIMER, USER_TIMER_MINIMUM, nullptr);
+    }
+}
+
+bool IsPartAnimating(HWND hwnd, int column, int row) {
+    SplitView* v = GetView(hwnd);
+    Part* part = v ? GetPart(v->awaitedGrid, column, row) : nullptr;
+    return part && IsInMotion(*part);
 }
 
 POINT GetPartOffset(HWND hwnd, int column, int row) {
@@ -447,7 +671,9 @@ bool DragPart(HWND hwnd, POINT point) {
         return false;
     }
 
-    GetPart(v->awaitedGrid, column, row)->order = ++v->topOrder;
+    Part* part = GetPart(v->awaitedGrid, column, row);
+    part->order = ++v->topOrder;
+    part->motion.isMoving = false; // Mouse available 
     v->dragColumn = column;
     v->dragRow = row;
     v->dragStart = PartPosition(v->awaitedGrid, column, row);

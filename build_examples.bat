@@ -5,3 +5,4 @@ set LIBS=-L. -lwindowplusplus -lgdi32 -lole32 -lwindowscodecs -luxtheme
 gcc -O2 Examples/Splitting.cpp -o Examples/Splitting.exe -Wl,--subsystem,windows %LIBS% -ISource/ || exit /b 1
 gcc -O2 Examples/OpenGL.cpp -o Examples/OpenGL.exe -Wl,--subsystem,windows %LIBS% -lopengl32 -ISource/ || exit /b 1
 gcc -O2 Examples/Splitting2.cpp -o Examples/Splitting2.exe -Wl,--subsystem,windows %LIBS% -ISource/ || exit /b 1
+gcc -O2 Examples/Animation.cpp -o Examples/Animation.exe -Wl,--subsystem,windows %LIBS% -ISource/ || exit /b 1

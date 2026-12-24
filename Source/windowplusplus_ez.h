@@ -32,10 +32,33 @@ void SetSplitGap(HWND hwnd, int x, int y);
 // Moves a part away from its place in the grid. The window will grow in any direction to fit it if necessary.
 void MovePart(HWND hwnd, int column, int row, int x, int y);
 
+enum class Easing {
+    Linear,
+    In,
+    Out,
+    InOut,
+    Overshoot,
+    Elastic,
+    Bounce
+};
+
+struct PartAnimation {
+    float duration = 0.4f; // Seconds
+    Easing easing = Easing::Out;
+    POINT target = {}; // Same as MovePart coords
+    SIZE targetSize = {}; // Optional: Stretches the part to this size in pixels.
+};
+
+// Tween animates a part over time from its current location.
+void AnimatePart(HWND hwnd, int column, int row, const PartAnimation& animation);
+
+// If a part is still moving or resizing from an animation.
+bool IsPartAnimating(HWND hwnd, int column, int row);
+
 // Returns how far a part has been moved from its place in the grid.
 POINT GetPartOffset(HWND hwnd, int column, int row);
 
-// Puts every part back to its place in the grid.
+// Puts every part back to its original place and size in the grid.
 void ResetParts(HWND hwnd);
 
 // Lets the mouse drag the part at a point to a different location
@@ -46,7 +69,7 @@ bool DragPart(HWND hwnd, POINT point);
 bool GetPartAt(HWND hwnd, POINT point, int* column, int* row);
 
 // Get the rectangle of a part in window coordinates.
-// Note: These dont include gaps or movement offsets for pieces!
+// Note: These dont include gaps, movement offsets or sizes for pieces!
 RECT GetPartRect(HWND hwnd, int column, int row);
 
 // Converts a point from window coordinates to "content" coordinates (excluding the titlebar).

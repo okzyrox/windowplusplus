@@ -947,6 +947,19 @@ void EndAnimation(State* s) {
     }
 }
 
+RECT MovedRect(const Piece& piece) {
+    RECT r = piece.source;
+    r.right = r.left + (piece.size.cx > 0 ? piece.size.cx : Width(r));
+    r.bottom = r.top + (piece.size.cy > 0 ? piece.size.cy : Height(r));
+    OffsetRect(&r, piece.offset.x, piece.offset.y);
+    return r;
+}
+
+bool IsStretched(const Piece& piece) {
+    RECT r = MovedRect(piece);
+    return Width(r) != Width(piece.source) || Height(r) != Height(piece.source);
+}
+
 RECT PieceView(const State* s) {
     if (!HasPieces(s)) {
         return WholeRect(s);
@@ -954,8 +967,7 @@ RECT PieceView(const State* s) {
 
     RECT view = {};
     for (int i = 0; i < s->pieceCount; ++i) {
-        RECT r = s->pieces[i].source;
-        OffsetRect(&r, s->pieces[i].offset.x, s->pieces[i].offset.y);
+        RECT r = MovedRect(s->pieces[i]);
         UnionRect(&view, &view, &r);
     }
 
@@ -972,12 +984,77 @@ uint32_t BlendPixel(uint32_t under, uint32_t over) {
     return over + (((under & 0xFF00FF) * keep >> 8) & 0xFF00FF) + ((under >> 8 & 0xFF00FF) * keep & 0xFF00FF00);
 }
 
+uint32_t MixPixels(uint32_t a, uint32_t b, uint32_t mix) {
+    uint32_t low = ((a & 0xFF00FF) * (256 - mix) + (b & 0xFF00FF) * mix) >> 8 & 0xFF00FF;
+    uint32_t high = ((a >> 8 & 0xFF00FF) * (256 - mix) + (b >> 8 & 0xFF00FF) * mix) & 0xFF00FF00;
+    return low | high;
+}
+
+void DrawStretchedPiece(State* s, const Piece& piece, const RECT& view) {
+    RECT whole = WholeRect(s);
+    RECT to = MovedRect(piece);
+    RECT from, r;
+    if (!IntersectRect(&from, &piece.source, &whole) || !IntersectRect(&r, &to, &view)) {
+        return;
+    }
+
+    int64_t stepX = (int64_t(Width(piece.source)) << 16) / Width(to);
+    int64_t stepY = (int64_t(Height(piece.source)) << 16) / Height(to);
+    auto clamp = [](int64_t position, LONG low, LONG high) {
+        return std::max(int64_t(low) << 16, std::min(position, int64_t(high - 1) << 16));
+    };
+
+    for (LONG y = r.top; y < r.bottom; ++y) {
+        int64_t v = (int64_t(piece.source.top) << 16) + ((2 * int64_t(y - to.top) + 1) * stepY - 65536) / 2;
+        v = clamp(v, from.top, from.bottom);
+
+        LONG row = LONG(v >> 16);
+        const uint32_t* upper = s->pixels + row * s->width;
+        const uint32_t* lower = s->pixels + std::min(row + 1, from.bottom - 1) * s->width;
+
+        uint32_t* out = s->output.pixels + (y - view.top) * s->output.width - view.left;
+        uint32_t mixedY = uint32_t(v >> 8 & 255);
+        LONG last = -1;
+        uint32_t left = 0;
+        uint32_t right = 0;
+        // todo: maybe an option for not scaling the titlebar / buttons?
+        // or no blend idk
+        int64_t u = (int64_t(piece.source.left) << 16) + ((2 * int64_t(r.left - to.left) + 1) * stepX - 65536) / 2;
+        for (LONG x = r.left; x < r.right; ++x, u += stepX) {
+            LONG column = LONG(u >> 16);
+            uint32_t mixX = uint32_t(u) >> 8 & 255;
+
+            if (column < from.left) {
+                column = from.left;
+                mixX = 0;
+            } else if (column >= from.right - 1) {
+                column = from.right - 1;
+                mixX = 0;
+            }
+
+            if (column != last) {
+                LONG next = std::min(column + 1, from.right - 1);
+                left = column == last + 1 && last >= 0 ? right : MixPixels(upper[column], lower[column], mixedY);
+                right = MixPixels(upper[next], lower[next], mixedY);
+                last = column;
+            }
+
+            out[x] = BlendPixel(out[x], MixPixels(left, right, mixX));
+        }
+    }
+}
+
 bool DrawPieces(State* s, const Piece* pieces, int count, const RECT& view) {
     if (!PrepareCanvasBuffer(&s->output, Width(view), Height(view))) {
         return false;
     }
 
     for (int i = 0; i < count; ++i) {
+        if (IsStretched(pieces[i])) {
+            DrawStretchedPiece(s, pieces[i], view);
+            continue;
+        }
+
         POINT offset = pieces[i].offset;
 
         RECT r = {
@@ -1015,10 +1092,16 @@ POINT UnmovePoint(const State* s, POINT p) {
     LONG closestDistance = 0x7FFFFFFF;
 
     for (int i = s->pieceCount - 1; i >= 0; --i) {
-        const RECT& r = s->pieces[i].source;
+        const RECT& source = s->pieces[i].source;
+        RECT r = MovedRect(s->pieces[i]);
         POINT moved = { p.x - s->pieces[i].offset.x, p.y - s->pieces[i].offset.y };
 
-        LONG distance = std::max({ r.left - moved.x, moved.x - r.right + 1, 0L }) + std::max({ r.top - moved.y, moved.y - r.bottom + 1, 0L });
+        if (IsStretched(s->pieces[i])) {
+            moved.x = source.left + LONG(std::floor(double(p.x - r.left) * Width(source) / Width(r)));
+            moved.y = source.top + LONG(std::floor(double(p.y - r.top) * Height(source) / Height(r)));
+        }
+
+        LONG distance = std::max({ r.left - p.x, p.x - r.right + 1, 0L }) + std::max({ r.top - p.y, p.y - r.bottom + 1, 0L });
 
 
         // REALLY SLOW!!
@@ -1080,12 +1163,6 @@ bool PresentMain(State* s, HDC dc, const RECT& window, const RECT& view) {
 
 /// Piece Windows
 
-RECT MovedRect(const Piece& piece) {
-    RECT r = piece.source;
-    OffsetRect(&r, piece.offset.x, piece.offset.y);
-    return r;
-}
-
 // How many pieces share a window
 int CountAttached(const State* s, int first) {
     int count = 1;
@@ -1103,7 +1180,7 @@ bool IsPlainArea(const State* s, const Piece* pieces, int count, const RECT& are
         size += int64_t(Width(r)) * Height(r);
 
         bool inside = r.left >= 0 && r.top >= 0 && r.right <= s->width && r.bottom <= s->height;
-        if (!inside || pieces[i].offset.x != pieces[0].offset.x || pieces[i].offset.y != pieces[0].offset.y) {
+        if (!inside || IsStretched(pieces[i]) || pieces[i].offset.x != pieces[0].offset.x || pieces[i].offset.y != pieces[0].offset.y) {
             return false;
         }
         

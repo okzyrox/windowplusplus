@@ -118,10 +118,11 @@ int Scale(HWND hwnd, int value);
 
 /// Window Pieces:
 
-// A command to move an area of the window.
+// A command to move or resize an area of the window.
 struct Piece {
     RECT source;
     POINT offset;
+    SIZE size = {}; // Stretches the area to this size.
 
     bool attached = false; // (pieceWindows only) If to share a window with the piece before it
 };
