@@ -43,11 +43,39 @@ struct Part {
     int order; // Z Order (highter to lower)
 };
 
+/// Layout
 struct Grid {
     int columns;
     int rows;
     SIZE gap;
+    float columnSlant;
+    float rowSlant;
     Part* parts;
+
+    bool IsSlanted() const {
+        return columnSlant != 0 || rowSlant != 0;
+    }
+
+    void SetSlant(float column, float row) {
+        column = std::max(-1.0f, std::min(column, 1.0f));
+        row = std::max(-1.0f, std::min(row, 1.0f));
+
+        if (column * row < -0.9f) {
+            row = -0.9f / column; // need to adjust as the grid wouldnt match up as well
+            // although not sure how well it does with this
+        }
+
+        columnSlant = column;
+        rowSlant = row;
+    }
+
+    Part* GetPart(int column, int row) const {
+        if (column < 0 || column >= columns || row < 0 || row >= rows) {
+            return nullptr;
+        }
+
+        return &parts[row * columns + column];
+    }
 };
 
 struct SplitView {
@@ -76,25 +104,158 @@ struct SplitView {
     POINT dragStart; // Where the part once was
 };
 
-/// Layout
+/// Diagonal cuts
+// todo: maybe more simplified rather than just diagonals..
 
-Part* GetPart(const Grid& grid, int column, int row) {
-    if (column < 0 || column >= grid.columns || row < 0 || row >= grid.rows) {
-        return nullptr;
+struct Slope {
+    double width;
+    double height;
+    double column; // How far the column cuts go left for each px down
+    double row; // How far the row cuts go down for each px right
+
+    Slope() : width(0), height(0), column(0), row(0) {}
+    Slope(const SplitView* v, const Grid& grid) {
+        RECT body = GetBodyRect(v->hwnd);
+        width = std::max(1L, body.right - body.left);
+        height = std::max(1L, body.bottom - body.top);
+        column = grid.columnSlant * width / height;
+        row = grid.rowSlant * height / width;
     }
+};
 
-    return &grid.parts[row * grid.columns + column];
+// Moves apart along the cuts, so they stay lined up.
+POINT GapOffset(const SplitView* v, const Grid& grid, int column, int row) {
+    Slope slope = Slope(v, grid);
+    double x = grid.gap.cx * column / std::sqrt(1 + slope.row * slope.row);
+    double y = grid.gap.cy * row / std::sqrt(1 + slope.column * slope.column);
+
+    return { 
+        std::lround(x - y * slope.column),
+        std::lround(y + x * slope.row)
+    };
 }
 
-POINT PartPosition(const Grid& grid, int column, int row) {
-    POINT offset = GetPart(grid, column, row)->offset;
-    return { offset.x + grid.gap.cx * column, offset.y + grid.gap.cy * row };
+POINT PartPosition(const SplitView* v, const Grid& grid, int column, int row) {
+    POINT offset = grid.GetPart(column, row)->offset;
+    POINT gap = GapOffset(v, grid, column, row);
+    return { offset.x + gap.x, offset.y + gap.y };
+}
+
+void GetCorners(const SplitView* v, const Grid& grid, int column, int row, POINT* corners) {
+    Slope slope = Slope(v, grid);
+    LONG top = GetBodyRect(v->hwnd).top;
+
+    // Some outer bits might get cut off by the window.
+    // although i dont really mind since the cutting stuff is quite slow on larger window sizes..
+    auto cut = [](int index, int count, double size) {
+        return index == 0 ? size * -3 : index == count ? size * 4 : size * index / count;
+    };
+
+    for (int i = 0; i < 4; ++i) {
+        double x = cut(column + (i == 1 || i == 2), grid.columns, slope.width);
+        double y = cut(row + (i >= 2), grid.rows, slope.height);
+
+        // Inbetween 2 cut points on the canvas
+        double xMiddle = x + (slope.height / 2 - y + slope.width / 2 * slope.row) * slope.column;
+        xMiddle /= 1 + slope.column * slope.row;
+        double yMiddle = y + (xMiddle - slope.width / 2) * slope.row;
+        corners[i] = { std::lround(xMiddle), top + std::lround(yMiddle) };
+    }
+}
+
+void FindSlantedPart(const SplitView* v, const Grid& grid, POINT point, int* column, int* row) {
+    Slope slope = Slope(v, grid);
+    double pointX = point.x + 0.5;
+    double pointY = point.y + 0.5 - GetBodyRect(v->hwnd).top;
+    double x = pointX - (slope.height / 2 - pointY) * slope.column;
+    double y = pointY - (pointX - slope.width / 2) * slope.row;
+
+    *column = std::max(0, std::min(int(std::floor(x * grid.columns / slope.width)), grid.columns - 1));
+    *row = std::max(0, std::min(int(std::floor(y * grid.rows / slope.height)), grid.rows - 1));
+}
+
+RECT ClipCorners(const POINT* corners, const RECT& area) {
+    struct CCPoint { // util
+        double x;
+        double y;
+    };
+    CCPoint points[8];
+
+    // Map corners
+    int count = 4;
+    for (int i = 0; i < 4; ++i) {
+        points[i] = {
+            double(corners[i].x),
+            double(corners[i].y)
+        };
+    }
+
+    // Map Area Sides
+    for (int side = 0; side < 4; ++side) {
+        auto inside = [&](const CCPoint& p) {
+            return side == 0 ? p.x - area.left : side == 1 ? area.right - p.x : side == 2 ? p.y - area.top : area.bottom - p.y;
+        };
+
+        CCPoint clipped[8];
+        int kept = 0;
+        for (int i = 0; i < count; ++i) {
+            const CCPoint& a = points[i];
+            const CCPoint& b = points[(i + 1) % count];
+            double insideA = inside(a);
+            double insideB = inside(b);
+
+            if (insideA >= 0 && kept < 8) {
+                clipped[kept++] = a;
+            }
+            if ((insideA >= 0) != (insideB >= 0) && kept < 8) {
+                double t = insideA / (insideA - insideB);
+                clipped[kept++] = { a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t };
+            }
+        }
+
+        std::copy_n(clipped, kept, points);
+        count = kept;
+    }
+
+    if (count == 0) {
+        return {};
+    }
+
+    CCPoint low = points[0];
+    CCPoint high = points[0];
+    for (int i = 1; i < count; ++i) {
+        low = {
+            std::min(low.x, points[i].x),
+            std::min(low.y, points[i].y)
+        };
+        high = {
+            std::max(high.x, points[i].x),
+            std::max(high.y, points[i].y)
+        };
+    }
+
+    if (high.x - low.x < 0.01 || high.y - low.y < 0.01) {
+        return {};
+    }
+
+    return {
+        std::max(area.left, LONG(std::floor(low.x)) - 1),
+        std::max(area.top, LONG(std::floor(low.y)) - 1),
+        std::min(area.right, LONG(std::ceil(high.x)) + 1),
+        std::min(area.bottom, LONG(std::ceil(high.y)) + 1)
+    };
 }
 
 RECT PartRect(const SplitView* v, const Grid& grid, int column, int row) {
     RECT body = GetBodyRect(v->hwnd);
     int width = body.right - body.left;
     int height = body.bottom - body.top;
+
+    if (grid.IsSlanted()) {
+        POINT corners[4];
+        GetCorners(v, grid, column, row, corners);
+        return ClipCorners(corners, body);
+    }
 
     return {
         MulDiv(width, column, grid.columns),
@@ -152,8 +313,8 @@ void AddPiece(PieceList* list, RECT source, POINT offset, bool attached = false)
 }
 
 void AddPartPiece(const SplitView* v, PieceList* list, int column, int row, const RECT& source, bool attached) {
-    POINT offset = PartPosition(v->grid, column, row);
-    SIZE size = GetPart(v->grid, column, row)->size;
+    POINT offset = PartPosition(v, v->grid, column, row);
+    SIZE size = v->grid.GetPart(column, row)->size;
     if (size.cx <= 0 || size.cy <= 0) {
         AddPiece(list, source, offset, attached);
         return;
@@ -174,6 +335,39 @@ void AddPartPiece(const SplitView* v, PieceList* list, int column, int row, cons
     AddPiece(list, source, { offset.x + to.left - source.left, offset.y + to.top - source.top }, attached);
     if (list->count > count) {
         list->pieces[count].size = { std::max(1L, to.right - to.left), std::max(1L, to.bottom - to.top) };
+    }
+}
+
+void AddSlantedPart(const SplitView* v, PieceList* list, int column, int row) {
+    POINT corners[4];
+    GetCorners(v, v->grid, column, row, corners);
+
+    int first = list->count;
+    auto add = [&](const RECT& source, bool isCut) {
+        int count = list->count;
+        AddPartPiece(v, list, column, row, source, count > first);
+        if (isCut && list->count > count) {
+            std::copy_n(corners, 4, list->pieces[count].corners);
+            list->pieces[count].cornerCount = 4;
+        }
+    };
+
+    RECT body = GetBodyRect(v->hwnd);
+    add(ClipCorners(corners, body), true);
+
+    if (v->splitTitleBar) {
+        // Button hitboxes are kept the same
+        // so that they can still be pressed (important!)
+        // otherwise everything else is choppable :axe:
+        LONG buttons = std::max(0L, GetButtonsRect(v->hwnd).left);
+        add(ClipCorners(corners, { 0, 0, buttons, body.top }), true);
+
+        int buttonColumn = 0;
+        int buttonRow = 0;
+        FindSlantedPart(v, v->grid, { (buttons + body.right) / 2, body.top / 2 }, &buttonColumn, &buttonRow);
+        if (column == buttonColumn && row == buttonRow) {
+            add({ buttons, 0, body.right, body.top }, false);
+        }
     }
 }
 
@@ -200,7 +394,7 @@ void AddWholeTitleBar(const SplitView* v, PieceList* list) {
 
     LONG titleLeft = std::max(1L, GetTitleRect(v->hwnd).left);
     LONG titleRight = std::max(titleLeft, GetButtonsRect(v->hwnd).left);
-    LONG gaps = v->grid.gap.cx * (v->grid.columns - 1);
+    LONG gaps = GapOffset(v, v->grid, v->grid.columns - 1, 0).x;
     LONG titleOffset = v->titlePosition == TitlePosition::Center ? gaps / 2 : 0;
 
     auto addSlice = [&](LONG left, LONG right, LONG offset) {
@@ -242,7 +436,7 @@ void UpdatePieces(const SplitView* v) {
 
     int count = grid.columns * grid.rows;
     int fillers = grid.gap.cx * (grid.columns - 1) + 3;
-    auto* pieces = static_cast<Piece*>(std::malloc((count + grid.columns + fillers) * sizeof(Piece)));
+    auto* pieces = static_cast<Piece*>(std::malloc((count * 3 + fillers) * sizeof(Piece)));
     auto* order = static_cast<int*>(std::malloc(count * sizeof(int)));
     PieceList list = { pieces, 0 };
 
@@ -265,6 +459,11 @@ void UpdatePieces(const SplitView* v) {
             int column = order[i] % grid.columns;
             int row = order[i] / grid.columns;
 
+            if (grid.IsSlanted()) {
+                AddSlantedPart(v, &list, column, row);
+                continue;
+            }
+
             AddPartPiece(v, &list, column, row, PartRect(v, column, row), false);
             if (row == 0 && v->splitTitleBar) {
                 AddPartPiece(v, &list, column, row, TitleRect(v, column), true);
@@ -285,17 +484,18 @@ SplitView* GetView(HWND hwnd) {
 }
 
 void FollowCursor(SplitView* v) { // Utility for dragging.
-    Part* part = GetPart(v->awaitedGrid, v->dragColumn, v->dragRow);
+    Part* part = v->awaitedGrid.GetPart(v->dragColumn, v->dragRow);
     if (!v->isDraggingPart || !part) {
         return;
     }
 
     POINT cursor;
+    POINT gap = GapOffset(v, v->awaitedGrid, v->dragColumn, v->dragRow);
     GetCursorPos(&cursor);
 
     part->offset = {
-        v->dragStart.x + cursor.x - v->dragCursor.x - v->awaitedGrid.gap.cx * v->dragColumn,
-        v->dragStart.y + cursor.y - v->dragCursor.y - v->awaitedGrid.gap.cy * v->dragRow
+        v->dragStart.x + cursor.x - v->dragCursor.x - gap.x,
+        v->dragStart.y + cursor.y - v->dragCursor.y - gap.y
     };
 }
 
@@ -361,7 +561,7 @@ bool IsInMotion(const Part& part) {
 }
 
 void AdvancePart(SplitView* v, int column, int row, double seconds) {
-    Part* part = GetPart(v->awaitedGrid, column, row);
+    Part* part = v->awaitedGrid.GetPart(column, row);
     Motion& motion = part->motion;
     motion.elapsed += seconds;
 
@@ -550,6 +750,7 @@ HWND CreateBasicSplittableWindow(const Options& options, const SplitOptions& spl
         FreeView(v);
         return nullptr;
     }
+    v->awaitedGrid.SetSlant(split.columnSlant, split.rowSlant);
 
     Options wrapped = options;
     wrapped.paint = options.paint ? OnSplitPaint : nullptr;
@@ -592,10 +793,17 @@ void SetSplitGap(HWND hwnd, int x, int y) {
     }
 }
 
+void SetSplitSlant(HWND hwnd, float columnSlant, float rowSlant) {
+    if (SplitView* v = GetView(hwnd)) {
+        v->awaitedGrid.SetSlant(columnSlant, rowSlant);
+        ApplyGrid(v);
+    }
+}
+
 /// EZ: Parts
 void MovePart(HWND hwnd, int column, int row, int x, int y) {
     SplitView* v = GetView(hwnd);
-    Part* part = v ? GetPart(v->awaitedGrid, column, row) : nullptr;
+    Part* part = v ? v->awaitedGrid.GetPart(column, row) : nullptr;
 
     if (part) {
         part->offset = { x, y };
@@ -606,7 +814,7 @@ void MovePart(HWND hwnd, int column, int row, int x, int y) {
 
 void AnimatePart(HWND hwnd, int column, int row, const PartAnimation& animation) {
     SplitView* v = GetView(hwnd);
-    Part* part = v ? GetPart(v->awaitedGrid, column, row) : nullptr;
+    Part* part = v ? v->awaitedGrid.GetPart(column, row) : nullptr;
     if (!part) {
         return;
     }
@@ -643,13 +851,13 @@ void AnimatePart(HWND hwnd, int column, int row, const PartAnimation& animation)
 
 bool IsPartAnimating(HWND hwnd, int column, int row) {
     SplitView* v = GetView(hwnd);
-    Part* part = v ? GetPart(v->awaitedGrid, column, row) : nullptr;
+    Part* part = v ? v->grid.GetPart(column, row) : nullptr;
     return part && IsInMotion(*part);
 }
 
 POINT GetPartOffset(HWND hwnd, int column, int row) {
     SplitView* v = GetView(hwnd);
-    Part* part = v ? GetPart(v->awaitedGrid, column, row) : nullptr;
+    Part* part = v ? v->grid.GetPart(column, row) : nullptr;
     return part ? part->offset : POINT{};
 }
 
@@ -671,12 +879,12 @@ bool DragPart(HWND hwnd, POINT point) {
         return false;
     }
 
-    Part* part = GetPart(v->awaitedGrid, column, row);
+    Part* part = v->awaitedGrid.GetPart(column, row);
     part->order = ++v->topOrder;
     part->motion.isMoving = false; // Mouse available 
     v->dragColumn = column;
     v->dragRow = row;
-    v->dragStart = PartPosition(v->awaitedGrid, column, row);
+    v->dragStart = PartPosition(v, v->awaitedGrid, column, row);
     GetCursorPos(&v->dragCursor);
 
     SetCapture(hwnd);
@@ -689,6 +897,12 @@ bool GetPartAt(HWND hwnd, POINT point, int* column, int* row) {
     const SplitView* v = GetView(hwnd);
     if (!v) {
         return false;
+    }
+
+    if (v->grid.IsSlanted()) {
+        RECT body = GetBodyRect(hwnd);
+        FindSlantedPart(v, v->grid, point, column, row);
+        return PtInRect(&body, point);
     }
 
     for (int i = 0; i < v->grid.columns * v->grid.rows; ++i) {
@@ -706,7 +920,8 @@ bool GetPartAt(HWND hwnd, POINT point, int* column, int* row) {
 
 RECT GetPartRect(HWND hwnd, int column, int row) {
     const SplitView* v = GetView(hwnd);
-    return v && GetPart(v->grid, column, row) ? PartRect(v, column, row) : RECT{};
+    Part* part = v ? v->grid.GetPart(column, row) : nullptr;
+    return part ? PartRect(v, column, row) : RECT{};
 }
 
 bool GetContentPoint(HWND hwnd, POINT* point) {

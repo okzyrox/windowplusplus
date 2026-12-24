@@ -9,6 +9,11 @@ struct SplitOptions {
     int columns = 2;
     int rows = 2;
     bool splitTitleBar = true; // Otherwise it stays whole across any splits
+
+    /// Slant Cuts
+
+    float columnSlant = 0; // Horizontal 
+    float rowSlant = 0; // Vertical (right)
 };
 
 
@@ -25,6 +30,9 @@ void SetSplitGrid(HWND hwnd, int columns, int rows);
 // Sets the gaps between columns and rows in pixels.
 // If its too large, then the window will grow either horizontally or vertically (right/down) to fit the gaps better.
 void SetSplitGap(HWND hwnd, int x, int y);
+
+// Sets how much the cuts split in slant.
+void SetSplitSlant(HWND hwnd, float columnSlant, float rowSlant);
 
 
 /// EZ: Parts (or Pieces)
@@ -70,6 +78,7 @@ bool GetPartAt(HWND hwnd, POINT point, int* column, int* row);
 
 // Get the rectangle of a part in window coordinates.
 // Note: These dont include gaps, movement offsets or sizes for pieces!
+// Note 2: Parts that are cut with diagonals / slants will return the area around the part as well.
 RECT GetPartRect(HWND hwnd, int column, int row);
 
 // Converts a point from window coordinates to "content" coordinates (excluding the titlebar).
