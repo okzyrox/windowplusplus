@@ -66,6 +66,12 @@ struct Options {
     // Scaled by DPI.
     int width = 600;
     int height = 400;
+    int minWidth = 0; // If unset, then uses internal default.
+    int minHeight = 0; // If unset, then uses internal default.
+    int maxWidth = 0; // If unset, then uses internal default.
+    int maxHeight = 0; // If unset, then uses internal default.
+    bool resizable = true; 
+
     bool topmost = false;
 
     bool minimizeButton = true; // Hidden

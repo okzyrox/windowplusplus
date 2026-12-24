@@ -32,6 +32,8 @@ const wchar_t* PIECE_CLASS_NAME = L"WPPPiece";
 
 /// Scaling
 constexpr int BORDER_SIZE = 6;
+constexpr int MIN_WIDTH = 200;
+constexpr int MIN_HEIGHT = 80;
 constexpr int DPI_SCALE = 96;
 constexpr int DPI_SCALE_TEN = 960;
 
@@ -157,6 +159,11 @@ struct State {
     LOGFONTW titleFont;
     int titleFontSize;
     wchar_t* titleFontFile;
+
+    // Size limits
+    SIZE minSize;
+    SIZE maxSize;
+    bool isResizable;
 
     // Buttons
     bool isWindowActive;
@@ -1479,7 +1486,7 @@ LRESULT CheckHit(State* s, LPARAM lParam) {
     POINT p = ScreenToWindow(s, { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
 
     bool zoomed = IsZoomed(s->hwnd);
-    int edge = zoomed ? 0 : Scale(s, BORDER_SIZE);
+    int edge = zoomed || !s->isResizable ? 0 : Scale(s, BORDER_SIZE);
     int frame = zoomed ? 0 : FrameThickness(s);
 
     if (p.y >= frame && p.x < s->width - frame && ButtonAt(s, p.x, p.y) != BUTTON_NONE) {
@@ -1513,16 +1520,46 @@ LRESULT CheckHit(State* s, LPARAM lParam) {
     return HTCLIENT;
 }
 
+void GetLimits(const State* s, int minimum, int maximum, int fallback, LONG* lowest, LONG* highest) {
+    if (minimum <= 0) {
+        minimum = s->isResizable ? fallback : 1;
+        if (maximum > 0) {
+            minimum = std::min(minimum, maximum);
+        }
+    }
+
+    *lowest = Scale(s, minimum);
+    *highest = maximum > 0 ? Scale(s, std::max(minimum, maximum)) : 0x7FFF;
+}
+
+void GetSizeLimits(const State* s, SIZE* lowest, SIZE* highest) {
+    GetLimits(s, s->minSize.cx, s->maxSize.cx, MIN_WIDTH, &lowest->cx, &highest->cx);
+    GetLimits(s, s->minSize.cy, s->maxSize.cy, MIN_HEIGHT, &lowest->cy, &highest->cy);
+}
+
 // With WS_CAPTION, windows likes to be a pain in the ass
 // and paired with borderless it decides to add an invisible frame to the window offscreen
 // which gets in the way of our titlebar....
 void LimitSize(State* s, MINMAXINFO* info) {
-    info->ptMinTrackSize.x = Scale(s, 200);
-    info->ptMinTrackSize.y = Scale(s, 80);
+    SIZE lowest, highest;
+    GetSizeLimits(s, &lowest, &highest);
 
-    if (HasPieces(s)) {
-        info->ptMinTrackSize.x += Width(s->view) - s->width;
-        info->ptMinTrackSize.y += Height(s->view) - s->height;
+    // The limits are for the whole window, which can take up more or less space when in pieces
+    SIZE extra = { Width(s->view) - s->width, Height(s->view) - s->height };
+    if (s->isMaximized) {
+        extra = { Width(s->normalView) - s->normalSize.cx, Height(s->normalView) - s->normalSize.cy };
+    }
+
+    // Its view is out of date when rescaling
+    if (!s->isRescaling) {
+        info->ptMinTrackSize = { std::max(1L, lowest.cx + extra.cx), std::max(1L, lowest.cy + extra.cy) };
+
+        if (s->maxSize.cx > 0) {
+            info->ptMaxTrackSize.x = std::max(1L, highest.cx + extra.cx);
+        }
+        if (s->maxSize.cy > 0) {
+            info->ptMaxTrackSize.y = std::max(1L, highest.cy + extra.cy);
+        }
     }
 
     // Cut off by borderless size on task bar
@@ -1535,10 +1572,10 @@ void LimitSize(State* s, MINMAXINFO* info) {
 
         info->ptMaxPosition.x = work.left - monitor.rcMonitor.left;
         info->ptMaxPosition.y = work.top - monitor.rcMonitor.top;
-        info->ptMaxSize.x = work.right - work.left;
+        info->ptMaxSize.x = std::min(work.right - work.left, highest.cx);
 
         // invisible frame
-        info->ptMaxSize.y = work.bottom - work.top - 1;
+        info->ptMaxSize.y = std::min(work.bottom - work.top - 1, highest.cy);
     }
 }
 
@@ -1845,6 +1882,9 @@ State* CreateState(HWND hwnd, const Options& options) {
     s->message = options.message;
     s->user = options.user;
     s->usePieceWindows = options.pieceWindows;
+    s->minSize = { options.minWidth, options.minHeight };
+    s->maxSize = { options.maxWidth, options.maxHeight };
+    s->isResizable = options.resizable;
     s->iconSource = options.icon;
     s->titlePosition = options.titlePosition;
     s->palette = options.palette;
@@ -2106,9 +2146,9 @@ HWND CreateWPPWindow(const Options& options) {
         WS_POPUP |
         WS_CAPTION | // Needed for animations
         WS_SYSMENU |
-        WS_THICKFRAME |
+        (options.resizable ? WS_THICKFRAME : 0) |
         (options.minimizeButton ? WS_MINIMIZEBOX : 0) |
-        (options.maximizeButton ? WS_MAXIMIZEBOX : 0),
+        (options.maximizeButton && options.resizable ? WS_MAXIMIZEBOX : 0),
         options.x, options.y,
         options.width, options.height,
         nullptr,
@@ -2124,16 +2164,22 @@ HWND CreateWPPWindow(const Options& options) {
     // WS_CAPTION adds rounded corners somehow? so we need to adjust.
     SetWindowTheme(hwnd, L"", L"");
 
+    State* s = GetState(hwnd);
+    if (!s) {
+        return hwnd;
+    }
+
     // Adjust for DPI.
+    SIZE lowest, highest;
+    GetSizeLimits(s, &lowest, &highest);
     SetWindowPos(
         hwnd, nullptr, 0, 0,
-        Scale(hwnd, options.width),
-        Scale(hwnd, options.height),
+        std::max(lowest.cx, std::min(LONG(Scale(s, options.width)), highest.cx)),
+        std::max(lowest.cy, std::min(LONG(Scale(s, options.height)), highest.cy)),
         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
     );
 
-    State* s = GetState(hwnd);
-    if (s && !s->pixels) {
+    if (!s->pixels) {
         RECT client;
         GetClientRect(hwnd, &client);
         CreateBuffer(s, client.right, client.bottom);
