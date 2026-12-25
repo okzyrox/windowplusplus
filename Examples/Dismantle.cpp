@@ -528,6 +528,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int nCmdShow) {
 
     wpp::Options options;
     options.title = L"Dismantle";
+    // options.width = 1280;
+    // options.height = 720;
     options.resizable = false;
     options.pieceWindows = true;
     options.paint = PaintBody;

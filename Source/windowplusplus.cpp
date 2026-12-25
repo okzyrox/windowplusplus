@@ -1191,7 +1191,19 @@ bool DrawPieces(State* s, const Piece* pieces, int count, const RECT& view) {
             int shift = offset.x - view.left;
             ShapeRow visible = GetShapeRow(shape, y + offset.y, r.left + offset.x, r.right + offset.x);
 
-            for (LONG x = visible.left - offset.x; x < visible.right - offset.x; ++x) {
+            LONG x = visible.left - offset.x;
+            LONG right = visible.right - offset.x;
+            LONG solidLeft = std::max(visible.solidLeft - offset.x, x);
+            LONG solidRight = std::min(visible.solidRight - offset.x, right);
+
+            for (; x < right; ++x) {
+                // Nothing is under the first piece so we dont have to bother with blending
+                if (i == 0 && x == solidLeft && solidLeft < solidRight) {
+                    std::copy_n(from + x, solidRight - x, to + x + shift);
+                    x = solidRight - 1;
+                    continue;
+                }
+
                 // Output buffer is always blendable so doing this for the pieces works suprisingly well
                 uint32_t pixel = SoftenPixel(from[x], shape, visible, x + offset.x, y + offset.y);
                 to[x + shift] = BlendPixel(to[x + shift], pixel);
