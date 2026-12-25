@@ -15,4 +15,3 @@ whilst looking visually similar to a normal window with the same (ish) features.
 
 * TODO
 -- Animated Images (via CutImage) by default
--- More examples

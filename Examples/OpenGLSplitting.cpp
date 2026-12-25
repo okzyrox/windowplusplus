@@ -271,7 +271,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int nCmdShow) {
     SceneData scene = {};
     scene.isBackgroundShow = true;
 
-    wchar_t title[15] = L"OpenGL Example";
+    const wchar_t* title = L"OpenGL Splitting Example";
 
     if (!LoadGLScene(scene)) {
         MessageBoxW(nullptr, L"OpenGL 3.3 is not available!", title, MB_ICONERROR);
@@ -284,7 +284,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int nCmdShow) {
     options.titlePosition = wpp::TitlePosition::Center;
     options.titleFont.file = L"Examples/assets/Montserrat-Medium.ttf";
     options.titleFont.size = 16;
-    options.topmost = true;
+    options.topmost = false;
     options.paint = PaintBody;
     options.message = OnMessage;
     options.user = &scene;
