@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <initializer_list>
 
 #ifdef _MSC_VER
 #pragma comment(lib, "user32.lib")
@@ -29,6 +30,11 @@ namespace {
 
 const wchar_t* CLASS_NAME = L"WPPWindow";
 const wchar_t* PIECE_CLASS_NAME = L"WPPPiece";
+
+/// Re-piecing
+constexpr LONG STRIP_HEIGHT = 128;
+constexpr int BLOCK_WIDTH = 64;
+constexpr int COMPARE_DELAY = 30; // Est. Best delay for doing the compare.
 
 /// Scaling
 constexpr int BORDER_SIZE = 6;
@@ -104,6 +110,12 @@ struct PieceWindow {
     RECT source; // Of its first piece so that it can be kept in the same window
     POINT corners[MAX_CORNERS];
     RECT area; // Relative to the whole window
+    uint64_t picture; // Which pieces it's showing.
+};
+
+struct RowChange { // Which part of a row is different
+    LONG left;
+    LONG right;
 };
 
 struct State {
@@ -145,6 +157,10 @@ struct State {
     int shownPieceWindows;
     SIZE blankSize; // Of the main window when it was made invisible
     HWND mouseWindow; // Which one the mouse was last over
+    uint64_t* shownBlocks; // Hashes of what the piece windows were last drawn from
+    RowChange* rowChanges;
+    SIZE shownSize;
+    int compareDelay;
 
     UINT dpi;
     int titleBarHeight;
@@ -823,7 +839,7 @@ void FreeCanvasBuffer(CanvasBuffer* buffer) {
     *buffer = {};
 }
 
-bool PrepareCanvasBuffer(CanvasBuffer* buffer, int w, int h) {
+bool PrepareCanvasBuffer(CanvasBuffer* buffer, int w, int h, const RECT& clear) {
     if (w > buffer->width || h > buffer->height) {
         int width = (std::max(w, buffer->width) + 255) & ~255;
         int height = (std::max(h, buffer->height) + 255) & ~255;
@@ -839,8 +855,8 @@ bool PrepareCanvasBuffer(CanvasBuffer* buffer, int w, int h) {
         buffer->height = height;
     }
 
-    for (int y = 0; y < h; ++y) {
-        std::fill_n(buffer->pixels + y * buffer->width, w, 0u);
+    for (LONG y = clear.top; y < clear.bottom; ++y) {
+        std::fill_n(buffer->pixels + y * buffer->width + clear.left, clear.right - clear.left, 0u);
     }
 
     return true;
@@ -1103,11 +1119,11 @@ uint32_t SoftenPixel(uint32_t pixel, const Shape& shape, const ShapeRow& row, LO
     return MixPixels(0, pixel, uint32_t(coverage * 256));
 }
 
-void DrawStretchedPiece(State* s, const Piece& piece, const RECT& view) {
+void DrawStretchedPiece(State* s, const Piece& piece, const RECT& view, const RECT& clip) {
     RECT whole = WholeRect(s);
     RECT to = MovedRect(piece);
     RECT from, r;
-    if (!IntersectRect(&from, &piece.source, &whole) || !IntersectRect(&r, &to, &view)) {
+    if (!IntersectRect(&from, &piece.source, &whole) || !IntersectRect(&r, &to, &clip)) {
         return;
     }
 
@@ -1163,14 +1179,16 @@ void DrawStretchedPiece(State* s, const Piece& piece, const RECT& view) {
     }
 }
 
-bool DrawPieces(State* s, const Piece* pieces, int count, const RECT& view) {
-    if (!PrepareCanvasBuffer(&s->output, Width(view), Height(view))) {
+bool DrawPieces(State* s, const Piece* pieces, int count, const RECT& view, const RECT& clip) {
+    RECT clear = clip; // maybe can be integrated with renderers? for now its fine
+    OffsetRect(&clear, -view.left, -view.top);
+    if (!PrepareCanvasBuffer(&s->output, Width(view), Height(view), clear)) {
         return false;
     }
 
     for (int i = 0; i < count; ++i) {
         if (IsStretched(pieces[i])) {
-            DrawStretchedPiece(s, pieces[i], view);
+            DrawStretchedPiece(s, pieces[i], view, clip);
             continue;
         }
 
@@ -1178,10 +1196,10 @@ bool DrawPieces(State* s, const Piece* pieces, int count, const RECT& view) {
         Shape shape = GetShape(pieces[i]);
 
         RECT r = {
-            std::max({ pieces[i].source.left, 0L, view.left - offset.x }),
-            std::max({ pieces[i].source.top, 0L, view.top - offset.y }),
-            std::min({ pieces[i].source.right, LONG(s->width), view.right - offset.x }),
-            std::min({ pieces[i].source.bottom, LONG(s->height), view.bottom - offset.y })
+            std::max({ pieces[i].source.left, 0L, clip.left - offset.x }),
+            std::max({ pieces[i].source.top, 0L, clip.top - offset.y }),
+            std::min({ pieces[i].source.right, LONG(s->width), clip.right - offset.x }),
+            std::min({ pieces[i].source.bottom, LONG(s->height), clip.bottom - offset.y })
         };
         
         // Devious
@@ -1268,13 +1286,23 @@ POINT ScreenToWindow(const State* s, POINT p) {
 
 /// Window Logic
 
-bool PresentWindow(HWND hwnd, HDC dc, POINT source, POINT* position, SIZE size) {
+bool PresentWindow(HWND hwnd, HDC dc, POINT source, POINT* position, SIZE size, const RECT* changed = nullptr) {
     BLENDFUNCTION blend = {};
+    UPDATELAYEREDWINDOWINFO info = {};
+
     blend.BlendOp = AC_SRC_OVER;
     blend.SourceConstantAlpha = 255;
     blend.AlphaFormat = AC_SRC_ALPHA;
 
-    return UpdateLayeredWindow(hwnd, nullptr, position, &size, dc, &source, 0, &blend, ULW_ALPHA);
+    info.cbSize = sizeof(info);
+    info.pptDst = position;
+    info.psize = &size;
+    info.hdcSrc = dc;
+    info.pptSrc = &source;
+    info.pblend = &blend;
+    info.dwFlags = ULW_ALPHA;
+    info.prcDirty = changed; // relative to new stuff
+    return UpdateLayeredWindowIndirect(hwnd, &info);
 }
 
 bool PresentMain(State* s, HDC dc, const RECT& window, const RECT& view) {
@@ -1385,7 +1413,7 @@ bool CreatePieceWindows(State* s, int count) {
             return false;
         }
 
-        s->pieceWindows[s->pieceWindowCount++] = { hwnd, {}, {}, {} };
+        s->pieceWindows[s->pieceWindowCount++] = { hwnd, {}, {}, {}, 0 };
     }
 
     return true;
@@ -1406,6 +1434,7 @@ void MatchPieceWindows(const State* s, PieceWindow* next, int groups) {
             PieceWindow& from = s->pieceWindows[i];
             if (from.hwnd && (!matchSource || IsSameArea(from, *to))) {
                 to->hwnd = from.hwnd;
+                to->picture = from.picture;
                 from.hwnd = nullptr;
             }
         }
@@ -1422,9 +1451,204 @@ void MatchPieceWindows(const State* s, PieceWindow* next, int groups) {
 void HidePieceWindows(State* s, int from) {
     for (int i = from; i < s->shownPieceWindows; ++i) {
         ShowWindow(s->pieceWindows[i].hwnd, SW_HIDE);
+        s->pieceWindows[i].picture = 0;
     }
 
     s->shownPieceWindows = std::min(s->shownPieceWindows, from);
+}
+
+uint64_t HashBlock(const uint32_t* pixels, int count) {
+    uint32_t lanes[4] = { 1, 2, 3, 4 }; // todo: make less arbitrary :(
+    auto mix = [](uint32_t lane, uint32_t pixel) {
+        lane = (lane ^ pixel) * 0x9E3779B1u;
+        return lane << 15 | lane >> 17;
+    };
+
+    int i = 0;
+    for (; i + 4 <= count; i += 4) {
+        lanes[0] = mix(lanes[0], pixels[i]);
+        lanes[1] = mix(lanes[1], pixels[i + 1]);
+        lanes[2] = mix(lanes[2], pixels[i + 2]);
+        lanes[3] = mix(lanes[3], pixels[i + 3]);
+    }
+    for (; i < count; ++i) {
+        lanes[0] = mix(lanes[0], pixels[i]);
+    }
+
+    return uint64_t(lanes[0] ^ lanes[2] * 0x85EBCA77u) << 32 | (lanes[1] ^ lanes[3] * 0xC2B2AE3Du);
+}
+
+bool FindChanges(State* s) { // Compares changes (vaguely)
+    // while this is probably pretty bad, it does manage to help with performance and overdrawing where unecessary
+    // as its a big problem with the natively rendered stuff (and would eventually) become
+    // an issue for things like opengl rendererd stuff on top at higher res.
+    
+    if (s->compareDelay > 0) {
+        --s->compareDelay;
+        return false;
+    }
+
+    int columns = (s->width + BLOCK_WIDTH - 1) / BLOCK_WIDTH;
+    bool isNew = s->shownSize.cx != s->width || s->shownSize.cy != s->height;
+    if (isNew) { // Size mismatch?
+        std::free(s->shownBlocks);
+        std::free(s->rowChanges);
+        s->shownBlocks = static_cast<uint64_t*>(std::malloc(size_t(columns) * s->height * sizeof(uint64_t)));
+        s->rowChanges = static_cast<RowChange*>(std::malloc(s->height * sizeof(RowChange)));
+        s->shownSize = {};
+        if (!s->shownBlocks || !s->rowChanges) {
+            return false;
+        }
+
+        s->shownSize = { s->width, s->height };
+    }
+
+    int64_t size = 0;
+    for (int y = 0; y < s->height; ++y) { // Hashed pixels mismatch/change?
+        const uint32_t* row = s->pixels + y * s->width;
+        uint64_t* shown = s->shownBlocks + y * columns;
+        RowChange change = {};
+
+        for (int i = 0; i < columns; ++i) {
+            int left = i * BLOCK_WIDTH;
+            int right = std::min(left + BLOCK_WIDTH, s->width);
+            uint64_t hash = HashBlock(row + left, right - left);
+
+            if (isNew || hash != shown[i]) {
+                shown[i] = hash;
+                change.left = change.right > 0 ? change.left : left;
+                change.right = right;
+            }
+        }
+
+        s->rowChanges[y] = change;
+        size += change.right - change.left;
+    }
+
+    if (!isNew && size > int64_t(s->width) * s->height * 3 / 4) {
+        s->compareDelay = COMPARE_DELAY;
+        s->shownSize = {};
+    }
+
+    return true;
+}
+
+uint64_t GetPicture(const Piece* pieces, int count, const RECT& area) {
+    // gibberish
+    uint64_t hash = 14695981039346656037ull;
+    auto add = [&](std::initializer_list<LONG> values) {
+        for (LONG value : values) {
+            hash = (hash ^ uint32_t(value)) * 1099511628211ull;
+        }
+    };
+
+    add({ Width(area), Height(area) });
+    for (int i = 0; i < count; ++i) {
+        const Piece& piece = pieces[i];
+        add({ piece.source.left, piece.source.top, piece.source.right, piece.source.bottom });
+        add({ piece.offset.x - area.left, piece.offset.y - area.top, piece.size.cx, piece.size.cy, piece.cornerCount }); // Also accounts for movements
+        for (int j = 0; j < std::min(piece.cornerCount, MAX_CORNERS); ++j) {
+            add({ piece.corners[j].x, piece.corners[j].y });
+        }
+    }
+
+    return hash | 1; // Should be the same unless changed? might need to test with timings
+}
+
+RECT GetChangedArea(const State* s, const Piece* pieces, int count, const RECT& strip) {
+    RECT changed = {};
+    for (int i = 0; i < count; ++i) {
+        RECT moved = MovedRect(pieces[i]);
+        RECT r;
+        if (!IntersectRect(&r, &moved, &strip)) {
+            continue;
+        }
+
+        bool isStretched = IsStretched(pieces[i]);
+        POINT offset = pieces[i].offset;
+        LONG top = std::max(0L, isStretched ? pieces[i].source.top : r.top - offset.y);
+        LONG bottom = std::min(LONG(s->height), isStretched ? pieces[i].source.bottom : r.bottom - offset.y);
+
+        for (LONG y = top; y < bottom; ++y) {
+            const RowChange& change = s->rowChanges[y];
+            if (isStretched) {
+                if (change.left < std::min(change.right, pieces[i].source.right) && change.right > pieces[i].source.left) {
+                    UnionRect(&changed, &changed, &r);
+                    break;
+                }
+                continue;
+            }
+
+            RECT row = {
+                std::max(change.left + offset.x, r.left), y + offset.y,
+                std::min(change.right + offset.x, r.right), y + offset.y + 1
+            };
+            if (change.left < change.right && row.left < row.right) {
+                UnionRect(&changed, &changed, &row);
+            }
+        }
+    }
+
+    return changed;
+}
+
+bool SendPieces(State* s, HDC dc, const PieceWindow& to, const Piece* pieces, int count, POINT position, const RECT* changed) {
+    const RECT& area = to.area;
+    POINT source = { area.left - pieces[0].offset.x, area.top - pieces[0].offset.y };
+    bool isPlain = IsPlainArea(s, pieces, count, area);
+
+    if (!isPlain) {
+        if (!DrawPieces(s, pieces, count, area, changed ? *changed : area)) {
+            return false;
+        }
+
+        source = {};
+        SelectObject(dc, s->output.bitmap);
+    }
+
+    RECT dirty = changed ? *changed : area;
+    OffsetRect(&dirty, -area.left, -area.top);
+    bool ok = PresentWindow(to.hwnd, dc, source, &position, { Width(area), Height(area) }, changed ? &dirty : nullptr);
+
+    if (!isPlain) {
+        GdiFlush();
+        SelectObject(dc, s->bitmap);
+    }
+
+    return ok;
+}
+
+bool UpdatePieceWindow(State* s, HDC dc, const PieceWindow& to, const Piece* pieces, int count, POINT position, bool isSame) {
+    // Mainly needing to do this as sending all the data and then clipping after
+    // is really slow for larger resolution windows, so its kinda cheated
+    // by sending differences in "strips" of pixels
+    const RECT& area = to.area;
+    auto getStrip = [&](LONG top) {
+        return GetChangedArea(s, pieces, count, { area.left, top, area.right, std::min(top + STRIP_HEIGHT, area.bottom) });
+    };
+
+    int64_t size = 0;
+    for (LONG top = area.top; isSame && top < area.bottom; top += STRIP_HEIGHT) {
+        RECT changed = getStrip(top);
+        size += int64_t(Width(changed)) * Height(changed);
+    }
+
+    if (!isSame || size > int64_t(Width(area)) * Height(area) / 2) {
+        return SendPieces(s, dc, to, pieces, count, position, nullptr);
+    }
+    if (size == 0) {
+        return UpdateLayeredWindow(to.hwnd, nullptr, &position, nullptr, nullptr, nullptr, 0, nullptr, 0);
+    }
+
+    bool ok = true;
+    for (LONG top = area.top; ok && top < area.bottom; top += STRIP_HEIGHT) {
+        RECT changed = getStrip(top);
+        if (!IsRectEmpty(&changed)) {
+            ok = SendPieces(s, dc, to, pieces, count, position, &changed);
+        }
+    }
+
+    return ok;
 }
 
 bool PresentPieceWindows(State* s, HDC dc, const RECT& window) {
@@ -1454,6 +1678,7 @@ bool PresentPieceWindows(State* s, HDC dc, const RECT& window) {
         std::copy_n(s->pieces[first].corners, MAX_CORNERS, next[i].corners);
     }
     MatchPieceWindows(s, next, groups);
+    bool canCompare = FindChanges(s);
 
     // Collect
 
@@ -1472,27 +1697,16 @@ bool PresentPieceWindows(State* s, HDC dc, const RECT& window) {
         }
         next[i].area = area;
 
-        POINT source = { area.left - pieces[0].offset.x, area.top - pieces[0].offset.y };
-        bool isPlain = IsPlainArea(s, pieces, count, area);
-        if (!isPlain) {
-            if (!DrawPieces(s, pieces, count, area)) {
-                continue;
-            }
-
-            source = {};
-            SelectObject(dc, s->output.bitmap);
-        }
-
         POINT position = {
             window.left - s->view.left + area.left,
             window.top - s->view.top + area.top
         };
-        PresentWindow(next[i].hwnd, dc, source, &position, { Width(area), Height(area) });
-
-        if (!isPlain) {
-            GdiFlush();
-            SelectObject(dc, s->bitmap);
-        }
+        uint64_t picture = GetPicture(pieces, count, area);
+        bool isSame = canCompare && picture == next[i].picture;
+        next[i].picture = UpdatePieceWindow(s, dc, next[i], pieces, count, position, isSame) ? picture : 0;
+    }
+    for (int i = groups; i < total; ++i) {
+        next[i].picture = 0;
     }
 
     // Reorder 
@@ -1523,7 +1737,7 @@ bool PresentPieceWindows(State* s, HDC dc, const RECT& window) {
 
     RECT whole = WholeRect(s);
     bool isBlank = s->isSeparated && s->blankSize.cx == s->width && s->blankSize.cy == s->height;
-    if (!isBlank && PrepareCanvasBuffer(&s->output, s->width, s->height)) {
+    if (!isBlank && PrepareCanvasBuffer(&s->output, s->width, s->height, whole)) {
         // only if theyre all together
         SelectObject(dc, s->output.bitmap);
         PresentMain(s, dc, window, whole);
@@ -1574,7 +1788,7 @@ void Present(State* s, HDC dc, const RECT& window) {
         Piece piece = { whole, {} };
         bool hasPieces = s->pieceCount > 0;
 
-        if (!DrawPieces(s, hasPieces ? s->pieces : &piece, hasPieces ? s->pieceCount : 1, view)) {
+        if (!DrawPieces(s, hasPieces ? s->pieces : &piece, hasPieces ? s->pieceCount : 1, view, view)) {
             return;
         }
 
@@ -1946,6 +2160,11 @@ LRESULT HandleMessage(State* s, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_DISPLAYCHANGE: // Will need to resend everything (as it might get invalidated)
+            s->shownSize = {};
+            Render(s);
+            break;
+
         case WM_SETTINGCHANGE:
         case WM_DWMCOLORIZATIONCOLORCHANGED:
             LoadTheme(s);
@@ -2146,6 +2365,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         std::free(s->pieces);
         std::free(s->awaitedPieces);
         std::free(s->pieceWindows);
+        std::free(s->shownBlocks);
+        std::free(s->rowChanges);
         std::free(s);
     }
 
