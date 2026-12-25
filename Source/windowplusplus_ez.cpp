@@ -34,6 +34,10 @@ struct Motion {
     POINT to;
     SIZE fromSize;
     SIZE toSize;
+
+    bool IsActive() const {
+        return isMoving || isResizing;
+    }
 };
 
 struct Part {
@@ -51,6 +55,20 @@ struct Grid {
     float columnSlant;
     float rowSlant;
     Part* parts;
+
+    int Count() const {
+        return columns * rows;
+    }
+
+    bool IsSplit() const {
+        if (gap.cx * (columns - 1) != 0 || gap.cy * (rows - 1) != 0) {
+            return true;
+        }
+
+        return std::any_of(parts, parts + Count(), [](const Part& part) {
+            return part.offset.x != 0 || part.offset.y != 0 || part.size.cx != 0 || part.size.cy != 0;
+        });
+    }
 
     bool IsSlanted() const {
         return columnSlant != 0 || rowSlant != 0;
@@ -75,6 +93,32 @@ struct Grid {
         }
 
         return &parts[row * columns + column];
+    }
+
+    bool Resize(int newColumns, int newRows) {
+        auto* resized = static_cast<Part*>(std::calloc(size_t(newColumns) * newRows, sizeof(Part)));
+        if (!resized) {
+            return false;
+        }
+
+        std::free(parts);
+        columns = newColumns;
+        rows = newRows;
+        parts = resized;
+        return true;
+    }
+
+    bool CopyFrom(const Grid& other) {
+        int count = other.Count();
+        auto* copy = static_cast<Part*>(std::realloc(parts, count * sizeof(Part)));
+        if (!copy) {
+            return false;
+        }
+
+        std::copy_n(other.parts, count, copy);
+        *this = other;
+        parts = copy;
+        return true;
     }
 };
 
@@ -102,6 +146,13 @@ struct SplitView {
     int dragRow;
     POINT dragCursor;
     POINT dragStart; // Where the part once was
+
+    void StopDraggingPart() {
+        if (isDraggingPart) {
+            isDraggingPart = false;
+            ReleaseCapture();
+        }
+    }
 };
 
 /// Diagonal cuts
@@ -269,54 +320,28 @@ RECT PartRect(const SplitView* v, int column, int row) {
     return PartRect(v, v->grid, column, row);
 }
 
-bool CopyGrid(Grid* to, const Grid& from) {
-    int count = from.columns * from.rows;
-    auto* parts = static_cast<Part*>(std::realloc(to->parts, count * sizeof(Part)));
-    if (!parts) {
-        return false;
-    }
-
-    std::copy_n(from.parts, count, parts);
-    *to = from;
-    to->parts = parts;
-    return true;
-}
-
-bool ResizeGrid(Grid* grid, int columns, int rows) {
-    auto* parts = static_cast<Part*>(std::calloc(size_t(columns) * rows, sizeof(Part)));
-    if (!parts) {
-        return false;
-    }
-
-    std::free(grid->parts);
-    grid->columns = columns;
-    grid->rows = rows;
-    grid->parts = parts;
-    return true;
-}
-
 /// Pieces
 
 struct PieceList {
     Piece* pieces;
     int count;
-};
 
-void AddPiece(PieceList* list, RECT source, POINT offset, bool attached = false) {
-    if (source.right > source.left && source.bottom > source.top) {
-        Piece piece = {};
-        piece.source = source;
-        piece.offset = offset;
-        piece.attached = attached;
-        list->pieces[list->count++] = piece;
+    void Add(RECT source, POINT offset, bool attached = false) {
+        if (source.right > source.left && source.bottom > source.top) {
+            Piece piece = {};
+            piece.source = source;
+            piece.offset = offset;
+            piece.attached = attached;
+            pieces[count++] = piece;
+        }
     }
-}
+};
 
 void AddPartPiece(const SplitView* v, PieceList* list, int column, int row, const RECT& source, bool attached) {
     POINT offset = PartPosition(v, v->grid, column, row);
     SIZE size = v->grid.GetPart(column, row)->size;
     if (size.cx <= 0 || size.cy <= 0) {
-        AddPiece(list, source, offset, attached);
+        list->Add(source, offset, attached);
         return;
     }
 
@@ -332,7 +357,7 @@ void AddPartPiece(const SplitView* v, PieceList* list, int column, int row, cons
     };
 
     int count = list->count;
-    AddPiece(list, source, { offset.x + to.left - source.left, offset.y + to.top - source.top }, attached);
+    list->Add(source, { offset.x + to.left - source.left, offset.y + to.top - source.top }, attached);
     if (list->count > count) {
         list->pieces[count].size = { std::max(1L, to.right - to.left), std::max(1L, to.bottom - to.top) };
     }
@@ -398,7 +423,7 @@ void AddWholeTitleBar(const SplitView* v, PieceList* list) {
     LONG titleOffset = v->titlePosition == TitlePosition::Center ? gaps / 2 : 0;
 
     auto addSlice = [&](LONG left, LONG right, LONG offset) {
-        AddPiece(list, { left, bar.top, right, bar.bottom }, { offset, 0 }, list->count > 0);
+        list->Add({ left, bar.top, right, bar.bottom }, { offset, 0 }, list->count > 0);
     };
 
     // Blanks between the gaps of the titlebar
@@ -417,24 +442,14 @@ void AddWholeTitleBar(const SplitView* v, PieceList* list) {
     addSlice(titleRight, bar.right, gaps);
 }
 
-bool IsSplit(const Grid& grid) {
-    if (grid.gap.cx * (grid.columns - 1) != 0 || grid.gap.cy * (grid.rows - 1) != 0) {
-        return true;
-    }
-
-    return std::any_of(grid.parts, grid.parts + grid.columns * grid.rows, [](const Part& part) {
-        return part.offset.x != 0 || part.offset.y != 0 || part.size.cx != 0 || part.size.cy != 0;
-    });
-}
-
 void UpdatePieces(const SplitView* v) {
     const Grid& grid = v->grid;
-    if (!IsSplit(grid)) {
+    if (!grid.IsSplit()) {
         SetPieces(v->hwnd, nullptr, 0);
         return;
     }
 
-    int count = grid.columns * grid.rows;
+    int count = grid.Count();
     int fillers = grid.gap.cx * (grid.columns - 1) + 3;
     auto* pieces = static_cast<Piece*>(std::malloc((count * 3 + fillers) * sizeof(Piece)));
     auto* order = static_cast<int*>(std::malloc(count * sizeof(int)));
@@ -502,7 +517,7 @@ void FollowCursor(SplitView* v) { // Utility for dragging.
 void ApplyGrid(SplitView* v) {
     FollowCursor(v);
 
-    if (!v->isCreating && !v->isDraggingWindow && CopyGrid(&v->grid, v->awaitedGrid)) { // cheaty opt
+    if (!v->isCreating && !v->isDraggingWindow && v->grid.CopyFrom(v->awaitedGrid)) { // cheaty opt
         UpdatePieces(v);
     }
 
@@ -554,10 +569,6 @@ LONG EaseBetween(LONG from, LONG to, double amount) {
 SIZE GridSize(const SplitView* v, int column, int row) {
     RECT r = PartRect(v, v->awaitedGrid, column, row);
     return { r.right - r.left, r.bottom - r.top };
-}
-
-bool IsInMotion(const Part& part) {
-    return part.motion.isMoving || part.motion.isResizing;
 }
 
 void AdvancePart(SplitView* v, int column, int row, double seconds) {
@@ -614,11 +625,11 @@ void AdvanceAnimations(SplitView* v) {
     bool hasMoved = false;
     bool isActive = false;
 
-    for (int i = 0; i < grid.columns * grid.rows; ++i) {
-        if (IsInMotion(grid.parts[i])) {
+    for (int i = 0; i < grid.Count(); ++i) {
+        if (grid.parts[i].motion.IsActive()) {
             AdvancePart(v, i % grid.columns, i / grid.columns, seconds);
             hasMoved = true;
-            isActive = isActive || IsInMotion(grid.parts[i]);
+            isActive = isActive || grid.parts[i].motion.IsActive();
         }
     }
 
@@ -628,13 +639,6 @@ void AdvanceAnimations(SplitView* v) {
     }
     if (hasMoved) {
         ApplyGrid(v);
-    }
-}
-
-void StopDraggingPart(SplitView* v) {
-    if (v->isDraggingPart) {
-        v->isDraggingPart = false;
-        ReleaseCapture();
     }
 }
 
@@ -680,7 +684,7 @@ bool OnSplitMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT* 
 
         case WM_EXITSIZEMOVE:
             v->isDraggingWindow = false;
-            if (CopyGrid(&v->grid, v->awaitedGrid)) {
+            if (v->grid.CopyFrom(v->awaitedGrid)) {
                 UpdatePieces(v);
             }
 
@@ -704,7 +708,7 @@ bool OnSplitMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT* 
         case WM_LBUTTONUP:
         case WM_RBUTTONUP:
         case WM_MBUTTONUP:
-            StopDraggingPart(v);
+            v->StopDraggingPart();
             break;
 
         case WM_CAPTURECHANGED:
@@ -746,7 +750,7 @@ HWND CreateBasicSplittableWindow(const Options& options, const SplitOptions& spl
 
     int columns = std::max(1, split.columns);
     int rows = std::max(1, split.rows);
-    if (!ResizeGrid(&v->awaitedGrid, columns, rows) || !CopyGrid(&v->grid, v->awaitedGrid)) {
+    if (!v->awaitedGrid.Resize(columns, rows) || !v->grid.CopyFrom(v->awaitedGrid)) {
         FreeView(v);
         return nullptr;
     }
@@ -780,8 +784,8 @@ void SetSplitGrid(HWND hwnd, int columns, int rows) {
     rows = std::max(1, rows);
 
     if (columns != v->awaitedGrid.columns || rows != v->awaitedGrid.rows) {
-        StopDraggingPart(v);
-        ResizeGrid(&v->awaitedGrid, columns, rows);
+        v->StopDraggingPart();
+        v->awaitedGrid.Resize(columns, rows);
         ApplyGrid(v);
     }
 }
@@ -837,7 +841,7 @@ void AnimatePart(HWND hwnd, int column, int row, const PartAnimation& animation)
     part->motion = motion;
 
     if (v->isDraggingPart && v->dragColumn == column && v->dragRow == row) {
-        StopDraggingPart(v);
+        v->StopDraggingPart();
     }
 
     if (!(animation.duration > 0)) {
@@ -852,7 +856,7 @@ void AnimatePart(HWND hwnd, int column, int row, const PartAnimation& animation)
 bool IsPartAnimating(HWND hwnd, int column, int row) {
     SplitView* v = GetView(hwnd);
     Part* part = v ? v->grid.GetPart(column, row) : nullptr;
-    return part && IsInMotion(*part);
+    return part && part->motion.IsActive();
 }
 
 POINT GetPartOffset(HWND hwnd, int column, int row) {
@@ -863,8 +867,8 @@ POINT GetPartOffset(HWND hwnd, int column, int row) {
 
 void ResetParts(HWND hwnd) {
     if (SplitView* v = GetView(hwnd)) {
-        StopDraggingPart(v);
-        std::fill_n(v->awaitedGrid.parts, v->awaitedGrid.columns * v->awaitedGrid.rows, Part{});
+        v->StopDraggingPart();
+        std::fill_n(v->awaitedGrid.parts, v->awaitedGrid.Count(), Part{});
         v->topOrder = 0;
         ApplyGrid(v);
     }
@@ -905,7 +909,7 @@ bool GetPartAt(HWND hwnd, POINT point, int* column, int* row) {
         return PtInRect(&body, point);
     }
 
-    for (int i = 0; i < v->grid.columns * v->grid.rows; ++i) {
+    for (int i = 0; i < v->grid.Count(); ++i) {
         RECT rect = PartRect(v, i % v->grid.columns, i / v->grid.columns);
 
         if (PtInRect(&rect, point)) {

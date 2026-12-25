@@ -43,6 +43,12 @@ constexpr int CONTEXT_COMPATIBILITY = 2;
 
 using CreateContextProc = HGLRC (WINAPI*)(HDC, HGLRC, const int*);
 
+template <typename T>
+bool LoadProc(T& proc, const char* name) {
+    proc = reinterpret_cast<T>(GetGLProc(name));
+    return proc != nullptr;
+}
+
 struct GLFunctions {
     void (APIENTRY* GenFramebuffers)(GLsizei, GLuint*);
     void (APIENTRY* DeleteFramebuffers)(GLsizei, const GLuint*);
@@ -55,6 +61,21 @@ struct GLFunctions {
     void (APIENTRY* BindRenderbuffer)(GLenum, GLuint);
     void (APIENTRY* RenderbufferStorageMultisample)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
     void (APIENTRY* BindBuffer)(GLenum, GLuint);
+
+    bool Load() {
+        // I would use glad although I dont want too many dependencies outside of examples.
+        return LoadProc(GenFramebuffers, "glGenFramebuffers") &&
+            LoadProc(DeleteFramebuffers, "glDeleteFramebuffers") &&
+            LoadProc(BindFramebuffer, "glBindFramebuffer") &&
+            LoadProc(CheckFramebufferStatus, "glCheckFramebufferStatus") &&
+            LoadProc(FramebufferRenderbuffer, "glFramebufferRenderbuffer") &&
+            LoadProc(BlitFramebuffer, "glBlitFramebuffer") &&
+            LoadProc(GenRenderbuffers, "glGenRenderbuffers") &&
+            LoadProc(DeleteRenderbuffers, "glDeleteRenderbuffers") &&
+            LoadProc(BindRenderbuffer, "glBindRenderbuffer") &&
+            LoadProc(RenderbufferStorageMultisample, "glRenderbufferStorageMultisample") &&
+            LoadProc(BindBuffer, "glBindBuffer");
+    }
 };
 
 enum Target {
@@ -82,187 +103,160 @@ struct GLSurface {
     // Restored after each frame.
     HDC previousDC;
     HGLRC previousContext;
-};
 
-namespace { // Begin Global Namespace
+    bool CreateHiddenWindow() {
+        HINSTANCE instance = GetModuleHandleW(nullptr);
+        WNDCLASSW wc = {};
 
-template <typename T>
-bool LoadProc(T& proc, const char* name) {
-    proc = reinterpret_cast<T>(GetGLProc(name));
-    return proc != nullptr;
-}
+        wc.style = CS_OWNDC;
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = instance;
+        wc.lpszClassName = GL_CLASS_NAME;
+        RegisterClassW(&wc);
 
-bool LoadGLFunctions(GLFunctions& gl) {
-    // I would use glad although I dont want too many dependencies outside of examples.
-    return LoadProc(gl.GenFramebuffers, "glGenFramebuffers") &&
-        LoadProc(gl.DeleteFramebuffers, "glDeleteFramebuffers") &&
-        LoadProc(gl.BindFramebuffer, "glBindFramebuffer") &&
-        LoadProc(gl.CheckFramebufferStatus, "glCheckFramebufferStatus") &&
-        LoadProc(gl.FramebufferRenderbuffer, "glFramebufferRenderbuffer") &&
-        LoadProc(gl.BlitFramebuffer, "glBlitFramebuffer") &&
-        LoadProc(gl.GenRenderbuffers, "glGenRenderbuffers") &&
-        LoadProc(gl.DeleteRenderbuffers, "glDeleteRenderbuffers") &&
-        LoadProc(gl.BindRenderbuffer, "glBindRenderbuffer") &&
-        LoadProc(gl.RenderbufferStorageMultisample, "glRenderbufferStorageMultisample") &&
-        LoadProc(gl.BindBuffer, "glBindBuffer");
-}
+        hwnd = CreateWindowExW(
+            0, GL_CLASS_NAME, L"", WS_POPUP,
+            0, 0, 1, 1,
+            nullptr, nullptr, instance, nullptr
+        );
 
-bool CreateHiddenWindow(GLSurface* s) {
-    HINSTANCE instance = GetModuleHandleW(nullptr);
-    WNDCLASSW wc = {};
+        if (!hwnd) {
+            return false;
+        }
 
-    wc.style = CS_OWNDC;
-    wc.lpfnWndProc = DefWindowProcW;
-    wc.hInstance = instance;
-    wc.lpszClassName = GL_CLASS_NAME;
-    RegisterClassW(&wc);
+        dc = GetDC(hwnd);
+        PIXELFORMATDESCRIPTOR format = {};
+        format.nSize = sizeof(format);
+        format.nVersion = 1;
+        format.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+        format.iPixelType = PFD_TYPE_RGBA;
+        format.cColorBits = 32;
 
-    s->hwnd = CreateWindowExW(
-        0, GL_CLASS_NAME, L"", WS_POPUP,
-        0, 0, 1, 1,
-        nullptr, nullptr, instance, nullptr
-    );
-
-    if (!s->hwnd) {
-        return false;
+        return SetPixelFormat(dc, ChoosePixelFormat(dc, &format), &format);
     }
 
-    s->dc = GetDC(s->hwnd);
-    PIXELFORMATDESCRIPTOR format = {};
-    format.nSize = sizeof(format);
-    format.nVersion = 1;
-    format.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
-    format.iPixelType = PFD_TYPE_RGBA;
-    format.cColorBits = 32;
+    bool CreateContext(const GLOptions& options) {
+        // Force older contexts so we can load extensions to create a newer context...
+        // a bit hacky I know.
+        HGLRC basic = wglCreateContext(dc);
+        if (!basic) {
+            return false;
+        }
 
-    return SetPixelFormat(s->dc, ChoosePixelFormat(s->dc, &format), &format);
-}
+        CreateContextProc create = nullptr;
+        if (wglMakeCurrent(dc, basic) && LoadProc(create, "wglCreateContextAttribsARB")) {
+            const int attributes[] = {
+                CONTEXT_MAJOR, options.major,
+                CONTEXT_MINOR, options.minor,
+                CONTEXT_PROFILE, options.compatibility ? CONTEXT_COMPATIBILITY : CONTEXT_CORE,
+                0
+            };
 
-bool CreateContext(GLSurface* s, const GLOptions& options) {
-    // Force older contexts so we can load extensions to create a newer context...
-    // a bit hacky I know.
-    HGLRC basic = wglCreateContext(s->dc);
-    if (!basic) {
-        return false;
+            context = create(dc, nullptr, attributes);
+        }
+
+        wglMakeCurrent(nullptr, nullptr);
+        wglDeleteContext(basic);
+
+        return context && wglMakeCurrent(dc, context);
     }
 
-    CreateContextProc create = nullptr;
-    if (wglMakeCurrent(s->dc, basic) && LoadProc(create, "wglCreateContextAttribsARB")) {
-        const int attributes[] = {
-            CONTEXT_MAJOR, options.major,
-            CONTEXT_MINOR, options.minor,
-            CONTEXT_PROFILE, options.compatibility ? CONTEXT_COMPATIBILITY : CONTEXT_CORE,
-            0
-        };
+    void FreeTargets() {
+        gl.DeleteFramebuffers(TARGET_COUNT, framebuffers);
+        gl.DeleteRenderbuffers(TARGET_COUNT, colors);
+        gl.DeleteRenderbuffers(1, &depth);
 
-        s->context = create(s->dc, nullptr, attributes);
+        std::fill(framebuffers, framebuffers + TARGET_COUNT, 0u);
+        std::fill(colors, colors + TARGET_COUNT, 0u);
+        depth = 0;
+        width = 0;
+        height = 0;
     }
 
-    wglMakeCurrent(nullptr, nullptr);
-    wglDeleteContext(basic);
+    bool ResizeTargets(int w, int h) {
+        if (width == w && height == h) {
+            return true;
+        }
 
-    return s->context && wglMakeCurrent(s->dc, s->context);
-}
+        FreeTargets();
+        gl.GenFramebuffers(TARGET_COUNT, framebuffers);
+        gl.GenRenderbuffers(TARGET_COUNT, colors);
+        gl.GenRenderbuffers(1, &depth);
 
-void FreeTargets(GLSurface* s) {
-    s->gl.DeleteFramebuffers(TARGET_COUNT, s->framebuffers);
-    s->gl.DeleteRenderbuffers(TARGET_COUNT, s->colors);
-    s->gl.DeleteRenderbuffers(1, &s->depth);
+        bool fbDone = true;
+        for (int i = 0; i < TARGET_COUNT; ++i) {
+            int count = i == TARGET_DRAW ? samples : 0;
 
-    std::fill(s->framebuffers, s->framebuffers + TARGET_COUNT, 0u);
-    std::fill(s->colors, s->colors + TARGET_COUNT, 0u);
-    s->depth = 0;
-    s->width = 0;
-    s->height = 0;
-}
+            gl.BindFramebuffer(FRAMEBUFFER, framebuffers[i]);
+            gl.BindRenderbuffer(RENDERBUFFER, colors[i]);
+            gl.RenderbufferStorageMultisample(RENDERBUFFER, count, GL_RGBA8, w, h);
+            gl.FramebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT, RENDERBUFFER, colors[i]);
 
-bool ResizeTargets(GLSurface* s, int w, int h) {
-    if (s->width == w && s->height == h) {
+            if (i == TARGET_DRAW) {
+                gl.BindRenderbuffer(RENDERBUFFER, depth);
+                gl.RenderbufferStorageMultisample(RENDERBUFFER, count, DEPTH24_STENCIL8, w, h);
+                gl.FramebufferRenderbuffer(FRAMEBUFFER, DEPTH_STENCIL_ATTACHMENT, RENDERBUFFER, depth);
+            }
+
+            fbDone = fbDone && gl.CheckFramebufferStatus(FRAMEBUFFER) == FRAMEBUFFER_COMPLETE;
+        }
+
+        gl.BindRenderbuffer(RENDERBUFFER, 0);
+
+        if (!fbDone) {
+            FreeTargets();
+            return false;
+        }
+
+        width = w;
+        height = h;
         return true;
     }
 
-    const GLFunctions& gl = s->gl;
-    FreeTargets(s);
-    gl.GenFramebuffers(TARGET_COUNT, s->framebuffers);
-    gl.GenRenderbuffers(TARGET_COUNT, s->colors);
-    gl.GenRenderbuffers(1, &s->depth);
+    void CopyTarget(Target from, Target to, bool flip) const {
+        gl.BindFramebuffer(READ_FRAMEBUFFER, framebuffers[from]);
+        gl.BindFramebuffer(DRAW_FRAMEBUFFER, framebuffers[to]);
+        gl.BlitFramebuffer(
+            0, 0, width, height,
+            0, flip ? height : 0, width, flip ? 0 : height,
+            GL_COLOR_BUFFER_BIT, GL_NEAREST
+        );
+    }
 
-    bool fbDone = true;
-    for (int i = 0; i < TARGET_COUNT; ++i) {
-        int samples = i == TARGET_DRAW ? s->samples : 0;
+    void ReadPixels(const Canvas& canvas) const {
+        GLint alignment = 0;
+        GLint rowLength = 0;
+        GLint skipRows = 0;
+        GLint skipPixels = 0;
+        glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+        glGetIntegerv(GL_PACK_ROW_LENGTH, &rowLength);
+        glGetIntegerv(GL_PACK_SKIP_ROWS, &skipRows);
+        glGetIntegerv(GL_PACK_SKIP_PIXELS, &skipPixels);
 
-        gl.BindFramebuffer(FRAMEBUFFER, s->framebuffers[i]);
-        gl.BindRenderbuffer(RENDERBUFFER, s->colors[i]);
-        gl.RenderbufferStorageMultisample(RENDERBUFFER, samples, GL_RGBA8, w, h);
-        gl.FramebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT, RENDERBUFFER, s->colors[i]);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glPixelStorei(GL_PACK_ROW_LENGTH, canvas.stride);
+        glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+        glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
 
-        if (i == TARGET_DRAW) {
-            gl.BindRenderbuffer(RENDERBUFFER, s->depth);
-            gl.RenderbufferStorageMultisample(RENDERBUFFER, samples, DEPTH24_STENCIL8, w, h);
-            gl.FramebufferRenderbuffer(FRAMEBUFFER, DEPTH_STENCIL_ATTACHMENT, RENDERBUFFER, s->depth);
+        gl.BindBuffer(PIXEL_PACK_BUFFER, 0);
+        gl.BindFramebuffer(READ_FRAMEBUFFER, framebuffers[TARGET_FLIPPED]);
+        glReadPixels(0, 0, width, height, BGRA, UNSIGNED_INT_8888_REV, canvas.pixels);
+
+        glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+        glPixelStorei(GL_PACK_ROW_LENGTH, rowLength);
+        glPixelStorei(GL_PACK_SKIP_ROWS, skipRows);
+        glPixelStorei(GL_PACK_SKIP_PIXELS, skipPixels);
+    }
+
+    void RestoreContext() {
+        if (previousContext != context) {
+            wglMakeCurrent(previousDC, previousContext);
         }
 
-        fbDone = fbDone && gl.CheckFramebufferStatus(FRAMEBUFFER) == FRAMEBUFFER_COMPLETE;
+        previousDC = nullptr;
+        previousContext = nullptr;
     }
-
-    gl.BindRenderbuffer(RENDERBUFFER, 0);
-
-    if (!fbDone) {
-        FreeTargets(s);
-        return false;
-    }
-
-    s->width = w;
-    s->height = h;
-    return true;
-}
-
-void CopyTarget(const GLSurface* s, Target from, Target to, bool flip) {
-    s->gl.BindFramebuffer(READ_FRAMEBUFFER, s->framebuffers[from]);
-    s->gl.BindFramebuffer(DRAW_FRAMEBUFFER, s->framebuffers[to]);
-    s->gl.BlitFramebuffer(
-        0, 0, s->width, s->height,
-        0, flip ? s->height : 0, s->width, flip ? 0 : s->height,
-        GL_COLOR_BUFFER_BIT, GL_NEAREST
-    );
-}
-
-void ReadPixels(const GLSurface* s, const Canvas& canvas) {
-    GLint alignment = 0;
-    GLint rowLength = 0;
-    GLint skipRows = 0;
-    GLint skipPixels = 0;
-    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
-    glGetIntegerv(GL_PACK_ROW_LENGTH, &rowLength);
-    glGetIntegerv(GL_PACK_SKIP_ROWS, &skipRows);
-    glGetIntegerv(GL_PACK_SKIP_PIXELS, &skipPixels);
-
-    glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    glPixelStorei(GL_PACK_ROW_LENGTH, canvas.stride);
-    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
-    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
-
-    s->gl.BindBuffer(PIXEL_PACK_BUFFER, 0);
-    s->gl.BindFramebuffer(READ_FRAMEBUFFER, s->framebuffers[TARGET_FLIPPED]);
-    glReadPixels(0, 0, s->width, s->height, BGRA, UNSIGNED_INT_8888_REV, canvas.pixels);
-
-    glPixelStorei(GL_PACK_ALIGNMENT, alignment);
-    glPixelStorei(GL_PACK_ROW_LENGTH, rowLength);
-    glPixelStorei(GL_PACK_SKIP_ROWS, skipRows);
-    glPixelStorei(GL_PACK_SKIP_PIXELS, skipPixels);
-}
-
-void RestoreContext(GLSurface* s) {
-    if (s->previousContext != s->context) {
-        wglMakeCurrent(s->previousDC, s->previousContext);
-    }
-
-    s->previousDC = nullptr;
-    s->previousContext = nullptr;
-}
-
-} // End Global Namespace
-
+};
 
 /// GL: General
 void* GetGLProc(const char* name) {
@@ -287,7 +281,7 @@ GLSurface* CreateGLSurface(const GLOptions& options) {
     HDC previousDC = wglGetCurrentDC();
     HGLRC previousContext = wglGetCurrentContext();
 
-    if (!CreateHiddenWindow(s) || !CreateContext(s, options) || !LoadGLFunctions(s->gl)) {
+    if (!s->CreateHiddenWindow() || !s->CreateContext(options) || !s->gl.Load()) {
         DestroyGLSurface(s);
         wglMakeCurrent(previousDC, previousContext);
         return nullptr;
@@ -334,8 +328,8 @@ bool BeginGL(GLSurface* surface, const Canvas& canvas) {
     surface->previousContext = wglGetCurrentContext();
 
     bool current = surface->previousContext == surface->context || MakeGLCurrent(surface);
-    if (!current || !ResizeTargets(surface, canvas.width, canvas.height)) {
-        RestoreContext(surface);
+    if (!current || !surface->ResizeTargets(canvas.width, canvas.height)) {
+        surface->RestoreContext();
         return false;
     }
 
@@ -356,11 +350,11 @@ bool EndGL(GLSurface* surface, const Canvas& canvas) {
         glDisable(GL_SCISSOR_TEST);
         glDisable(FRAMEBUFFER_SRGB);
 
-        CopyTarget(surface, TARGET_DRAW, TARGET_RESOLVE, false);
-        CopyTarget(surface, TARGET_RESOLVE, TARGET_FLIPPED, true);
+        surface->CopyTarget(TARGET_DRAW, TARGET_RESOLVE, false);
+        surface->CopyTarget(TARGET_RESOLVE, TARGET_FLIPPED, true);
 
         GdiFlush();
-        ReadPixels(surface, canvas);
+        surface->ReadPixels(canvas);
 
         if (canScissor) {
             glEnable(GL_SCISSOR_TEST);
@@ -371,7 +365,7 @@ bool EndGL(GLSurface* surface, const Canvas& canvas) {
         }
     }
 
-    RestoreContext(surface);
+    surface->RestoreContext();
     return matches;
 }
 
