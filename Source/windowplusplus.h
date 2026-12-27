@@ -104,6 +104,11 @@ void Redraw(HWND hwnd);
 // Changes the titlebar colors.
 void SetPalette(HWND hwnd, const Palette& palette);
 
+// Covers the whole monitor without a titlebar, or goes back to how it was. Does nothing while maximized.
+// Pieces are joined, but can be set again.
+void SetFullscreen(HWND hwnd, bool fullscreen);
+bool IsFullscreen(HWND hwnd);
+
 // Get the rectangle of the body (canvas) area in window coordinates.
 RECT GetBodyRect(HWND hwnd);
 

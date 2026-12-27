@@ -162,6 +162,11 @@ struct State {
     SIZE shownSize;
     int compareDelay;
 
+    // Fullscreen
+    bool isFullscreen;
+    RECT windowedRect; // To go back to
+    LONG_PTR windowedStyle;
+
     UINT dpi;
     int titleBarHeight;
     TitleBarTheme theme;
@@ -335,6 +340,11 @@ void LoadTheme(State* s) {
 }
 
 void UpdateMetrics(State* s) {
+    if (s->isFullscreen) {
+        s->titleBarHeight = 0;
+        return;
+    }
+
     s->titleBarHeight = GetSystemMetricsForDpi(SM_CYCAPTION, s->dpi);
 
     if (!IsZoomed(s->hwnd)) { // If offscreen, then push offscreen
@@ -1834,7 +1844,9 @@ void Render(State* s) {
     HGDIOBJ old = SelectObject(dc, s->bitmap);
 
     DrawBody(s, dc);
-    DrawTitleBar(s, dc);
+    if (!s->isFullscreen) {
+        DrawTitleBar(s, dc);
+    }
 
     GdiFlush();
 
@@ -1844,7 +1856,7 @@ void Render(State* s) {
         s->pixels[i] |= 0xFF000000;
     }
 
-    if (!IsZoomed(s->hwnd)) {
+    if (!IsZoomed(s->hwnd) && !s->isFullscreen) {
         DrawTitleBarFrame(s);
     }
     DrawOverlay(s, dc);
@@ -1885,6 +1897,10 @@ void SetHotButton(State* s, int button) {
 }
 
 LRESULT CheckHit(State* s, LPARAM lParam) {
+    if (s->isFullscreen) {
+        return HTCLIENT;
+    }
+
     POINT p = ScreenToWindow(s, { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
 
     bool zoomed = IsZoomed(s->hwnd);
@@ -1934,6 +1950,15 @@ void GetLimits(const State* s, int minimum, int maximum, int fallback, LONG* low
     *highest = maximum > 0 ? Scale(s, std::max(minimum, maximum)) : 0x7FFF;
 }
 
+void CoverMonitor(HWND hwnd) {
+    MONITORINFO monitor = {};
+    monitor.cbSize = sizeof(monitor);
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        const RECT& r = monitor.rcMonitor;
+        SetWindowPos(hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
+
 void GetSizeLimits(const State* s, SIZE* lowest, SIZE* highest) {
     GetLimits(s, s->minSize.cx, s->maxSize.cx, MIN_WIDTH, &lowest->cx, &highest->cx);
     GetLimits(s, s->minSize.cy, s->maxSize.cy, MIN_HEIGHT, &lowest->cy, &highest->cy);
@@ -1943,6 +1968,10 @@ void GetSizeLimits(const State* s, SIZE* lowest, SIZE* highest) {
 // and paired with borderless it decides to add an invisible frame to the window offscreen
 // which gets in the way of our titlebar....
 void LimitSize(State* s, MINMAXINFO* info) {
+    if (s->isFullscreen) {
+        return;
+    }
+
     SIZE lowest, highest;
     GetSizeLimits(s, &lowest, &highest);
 
@@ -2147,6 +2176,12 @@ LRESULT HandleMessage(State* s, UINT msg, WPARAM wParam, LPARAM lParam) {
                 CreateBuffer(s, MulDiv(s->width, s->dpi, previous), MulDiv(s->height, s->dpi, previous));
             }
 
+            if (s->isFullscreen) {
+                s->isRescaling = false;
+                Render(s);
+                return 0;
+            }
+
             const RECT* r = reinterpret_cast<const RECT*>(lParam);
             SetWindowPos(
                 hwnd, nullptr,
@@ -2162,6 +2197,9 @@ LRESULT HandleMessage(State* s, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DISPLAYCHANGE: // Will need to resend everything (as it might get invalidated)
             s->shownSize = {};
+            if (s->isFullscreen) {
+                CoverMonitor(s->hwnd);
+            }
             Render(s);
             break;
 
@@ -2627,6 +2665,38 @@ void SetPalette(HWND hwnd, const Palette& palette) {
         s->palette = palette;
         Render(s);
     }
+}
+
+void SetFullscreen(HWND hwnd, bool fullscreen) {
+    State* s = GetState(hwnd);
+    if (!s || s->isFullscreen == fullscreen || IsZoomed(hwnd) || IsIconic(hwnd)) {
+        return;
+    }
+
+    SetPieces(hwnd, nullptr, 0);
+
+    // The taskbar only gets out of the way of windows without a caption
+    if (fullscreen) {
+        GetWindowRect(hwnd, &s->windowedRect);
+        s->windowedStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        s->isFullscreen = true;
+        UpdateMetrics(s);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, s->windowedStyle & ~(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX));
+        CoverMonitor(hwnd);
+    } else {
+        const RECT& r = s->windowedRect;
+        LONG_PTR changed = WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX;
+        s->isFullscreen = false;
+        UpdateMetrics(s);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, GetWindowLongPtrW(hwnd, GWL_STYLE) | (s->windowedStyle & changed));
+        SetWindowPos(hwnd, nullptr, r.left, r.top, Width(r), Height(r), SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    Render(s);
+}
+
+bool IsFullscreen(HWND hwnd) {
+    State* s = GetState(hwnd);
+    return s && s->isFullscreen;
 }
 
 RECT GetBodyRect(HWND hwnd) {
