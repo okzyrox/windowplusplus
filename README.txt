@@ -6,12 +6,17 @@ whilst looking visually similar to a normal window with the same (ish) features.
 -- Emulated Windows titlebar & features
 -- User theme support
 -- Custom app callbacks.
--- Custom renderer over painting (OpenGL for now! see \Examples\OpenGL)
+-- Custom renderer over painting 
+    - Native OpenGL (see \Examples\OpenGLBasic or \Examples\OpenGLSplitting)
+    - BGFX Alternating (see \Examples\BGFXBasic)
 
 * Build Requirements
 - mingw64
 - GDI32 (examples)
-- OpenGL (window++opengl & examples)
+
+* Optional Requirements
+- BGFX (window++bgfx & examples)
+    - Set "BGFX_DIR" to the root of BGFX.
 
 * TODO
 -- Animated Images (via CutImage) by default
